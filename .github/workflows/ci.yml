@@ -1,0 +1,32 @@
+name: ci
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  windows-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run tests
+        shell: pwsh
+        run: .\scripts\test.ps1
+      - name: Build
+        shell: pwsh
+        run: .\scripts\build.ps1
+      - name: Smoke test
+        shell: pwsh
+        run: .\scripts\smoke-test.ps1
+      - name: Package
+        shell: pwsh
+        run: .\scripts\package.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kerminal-windows-package
+          path: build/package/kerminal-windows-amd64.zip
