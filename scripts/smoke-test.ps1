@@ -3,8 +3,9 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $BuildScript = Join-Path $PSScriptRoot "build.ps1"
 $OutputDir = Join-Path $RepoRoot "build\debug"
+$UserDataDir = Join-Path $OutputDir "user-data"
 $ExePath = Join-Path $OutputDir "gorustterm.exe"
-$SessionPath = Join-Path $OutputDir "sessions.json"
+$SessionPath = Join-Path $UserDataDir "sessions.json"
 $FramePath = Join-Path $OutputDir "last-frame.ansi"
 $RuntimeReportPath = Join-Path $OutputDir "runtime-check.json"
 
@@ -16,11 +17,22 @@ if (-not (Test-Path $ExePath)) {
 
 $runOutput = $null
 $runSucceeded = $false
+$previousUserDataDir = $env:KERMINAL_USER_DATA_DIR
 for ($attempt = 1; $attempt -le 5; $attempt++) {
-    $runOutput = & $ExePath 2>&1 | Out-String
-    if ($LASTEXITCODE -eq 0) {
-        $runSucceeded = $true
-        break
+    try {
+        $env:KERMINAL_USER_DATA_DIR = $UserDataDir
+        $runOutput = & $ExePath 2>&1 | Out-String
+        if ($LASTEXITCODE -eq 0) {
+            $runSucceeded = $true
+            break
+        }
+    }
+    finally {
+        if ($null -ne $previousUserDataDir) {
+            $env:KERMINAL_USER_DATA_DIR = $previousUserDataDir
+        } else {
+            Remove-Item Env:KERMINAL_USER_DATA_DIR -ErrorAction SilentlyContinue
+        }
     }
     Start-Sleep -Milliseconds (250 * $attempt)
 }
@@ -40,17 +52,12 @@ if (-not (Test-Path $SessionPath)) {
     throw "expected session store at $SessionPath"
 }
 
-if (-not (Test-Path $FramePath)) {
-    throw "expected rendered frame at $FramePath"
+if (Test-Path $FramePath) {
+    throw "privacy default should not write diagnostic frame at $FramePath"
 }
 
 if (-not (Test-Path $RuntimeReportPath)) {
     throw "expected runtime report at $RuntimeReportPath"
-}
-
-$frame = Get-Content $FramePath -Raw
-if ([string]::IsNullOrWhiteSpace($frame)) {
-    throw "rendered frame was empty"
 }
 
 $raw = Get-Content $SessionPath -Raw
@@ -69,7 +76,8 @@ if ($localSessions.Count -ne 1) {
 }
 
 $runtimeReport = Get-Content $RuntimeReportPath -Raw | ConvertFrom-Json
-if ($runtimeReport.version -ne '0.2.0') {
+$expectedVersion = (Get-Content (Join-Path $RepoRoot "VERSION") -Raw).Trim()
+if ($runtimeReport.version -ne $expectedVersion) {
     throw "unexpected runtime report version: $($runtimeReport.version)"
 }
 if ($runtimeReport.rust_core_version -lt 1) {
@@ -79,5 +87,5 @@ if ($runtimeReport.rust_core_version -lt 1) {
 Write-Host "Smoke test passed"
 Write-Host $runOutput.Trim()
 Write-Host "Validated session store: $SessionPath"
-Write-Host "Validated rendered frame: $FramePath"
+Write-Host "Validated diagnostic frame is disabled by default: $FramePath"
 Write-Host "Validated runtime report: $RuntimeReportPath"

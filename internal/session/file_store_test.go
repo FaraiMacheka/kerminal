@@ -51,3 +51,35 @@ func TestFileStoreRejectsInvalidExistingData(t *testing.T) {
 		t.Fatal("NewFileStore() error = nil, want validation failure")
 	}
 }
+
+func TestFileStoreDeleteAndCaseInsensitiveUpdate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sessions.json")
+	store, err := NewFileStore(path)
+	if err != nil {
+		t.Fatalf("NewFileStore() error = %v", err)
+	}
+
+	if err := store.Save(Session{Name: "Prod", Type: TypeSSH, Host: "example.com", User: "alice"}); err != nil {
+		t.Fatalf("Save() error = %v", err)
+	}
+	if err := store.Save(Session{Name: "prod", Type: TypeSSH, Host: "example.com", User: "bob"}); err != nil {
+		t.Fatalf("Save(update) error = %v", err)
+	}
+	sessions := store.List()
+	if len(sessions) != 1 {
+		t.Fatalf("List() len = %d, want 1", len(sessions))
+	}
+	if sessions[0].User != "bob" {
+		t.Fatalf("updated User = %q, want bob", sessions[0].User)
+	}
+
+	if err := store.Delete("PROD"); err != nil {
+		t.Fatalf("Delete() error = %v", err)
+	}
+	if len(store.List()) != 0 {
+		t.Fatalf("List() len after delete = %d, want 0", len(store.List()))
+	}
+	if err := store.Delete("missing"); err == nil {
+		t.Fatal("Delete(missing) error = nil, want not found")
+	}
+}

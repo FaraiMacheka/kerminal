@@ -39,6 +39,15 @@ func (s *FileStore) List() []Session {
 	return out
 }
 
+func (s *FileStore) Delete(name string) error {
+	var removed bool
+	s.sessions, removed = deleteSession(s.sessions, name)
+	if !removed {
+		return ErrNotFound{Name: name}
+	}
+	return s.flush()
+}
+
 func (s *FileStore) load() error {
 	data, err := os.ReadFile(s.path)
 	if err != nil {

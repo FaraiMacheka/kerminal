@@ -9,15 +9,13 @@ import (
 	"time"
 )
 
-const appVersion = "0.2.0"
+var appVersion = "0.2.0-alpha.1"
 
 type startupState struct {
 	LastSeenVersion string `json:"last_seen_version"`
 }
 
-func maybeShowStartupBanner(outputDir string, out io.Writer) error {
-	statePath := filepath.Join(outputDir, "app-state.json")
-
+func maybeShowStartupBanner(statePath string, out io.Writer) error {
 	state, err := loadStartupState(statePath)
 	if err != nil {
 		return err

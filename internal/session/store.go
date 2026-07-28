@@ -1,8 +1,11 @@
 package session
 
+import "strings"
+
 type Store interface {
 	Save(Session) error
 	List() []Session
+	Delete(name string) error
 }
 
 type MemoryStore struct {
@@ -27,12 +30,31 @@ func (s *MemoryStore) List() []Session {
 	return out
 }
 
+func (s *MemoryStore) Delete(name string) error {
+	var removed bool
+	s.sessions, removed = deleteSession(s.sessions, name)
+	if !removed {
+		return ErrNotFound{Name: name}
+	}
+	return nil
+}
+
 func upsertSession(sessions []Session, session Session) []Session {
 	for i := range sessions {
-		if sessions[i].Name == session.Name {
+		if strings.EqualFold(sessions[i].Name, session.Name) {
 			sessions[i] = session
 			return sessions
 		}
 	}
 	return append(sessions, session)
+}
+
+func deleteSession(sessions []Session, name string) ([]Session, bool) {
+	name = strings.TrimSpace(name)
+	for i := range sessions {
+		if strings.EqualFold(sessions[i].Name, name) {
+			return append(sessions[:i], sessions[i+1:]...), true
+		}
+	}
+	return sessions, false
 }

@@ -8,17 +8,17 @@ import (
 )
 
 func TestMaybeShowStartupBannerOnFirstRun(t *testing.T) {
-	outputDir := t.TempDir()
+	statePath := filepath.Join(t.TempDir(), "app-state.json")
 	var out bytes.Buffer
 
-	if err := maybeShowStartupBanner(outputDir, &out); err != nil {
+	if err := maybeShowStartupBanner(statePath, &out); err != nil {
 		t.Fatalf("maybeShowStartupBanner() error = %v", err)
 	}
 	if !strings.Contains(out.String(), "First launch") {
 		t.Fatalf("banner output = %q, want first launch text", out.String())
 	}
 
-	state, err := loadStartupState(filepath.Join(outputDir, "app-state.json"))
+	state, err := loadStartupState(statePath)
 	if err != nil {
 		t.Fatalf("loadStartupState() error = %v", err)
 	}
@@ -28,13 +28,13 @@ func TestMaybeShowStartupBannerOnFirstRun(t *testing.T) {
 }
 
 func TestMaybeShowStartupBannerSkipsRepeatedRun(t *testing.T) {
-	outputDir := t.TempDir()
-	if err := saveStartupState(filepath.Join(outputDir, "app-state.json"), startupState{LastSeenVersion: appVersion}); err != nil {
+	statePath := filepath.Join(t.TempDir(), "app-state.json")
+	if err := saveStartupState(statePath, startupState{LastSeenVersion: appVersion}); err != nil {
 		t.Fatalf("saveStartupState() error = %v", err)
 	}
 
 	var out bytes.Buffer
-	if err := maybeShowStartupBanner(outputDir, &out); err != nil {
+	if err := maybeShowStartupBanner(statePath, &out); err != nil {
 		t.Fatalf("maybeShowStartupBanner() error = %v", err)
 	}
 	if out.Len() != 0 {

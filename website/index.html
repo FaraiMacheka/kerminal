@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>kerminal - Windows terminal alpha</title>
+    <meta name="description" content="kerminal is a Windows terminal alpha for local shells and OpenSSH-backed SSH sessions.">
+    <link rel="stylesheet" href="styles.css">
+  </head>
+  <body>
+    <header class="site-header">
+      <a class="brand" href="#top" aria-label="kerminal home">
+        <span class="brand-mark">k</span>
+        <span>kerminal</span>
+      </a>
+      <nav class="nav" aria-label="Primary">
+        <a href="#install">Install</a>
+        <a href="#sessions">Sessions</a>
+        <a href="#privacy">Privacy</a>
+        <a href="../docs/user-manual.md">User manual</a>
+      </nav>
+    </header>
+
+    <main id="top">
+      <section class="hero">
+        <div class="hero-copy">
+          <h1>Windows terminal alpha for local shells and SSH</h1>
+          <p>kerminal is a portable Windows terminal alpha focused on practical local shells, saved OpenSSH sessions, and privacy-safe diagnostics.</p>
+          <div class="actions">
+            <a class="button primary" href="../build/package/kerminal-windows-amd64.zip">Download alpha ZIP</a>
+            <a class="button secondary" href="../docs/user-manual.md">Read user manual</a>
+          </div>
+          <p class="supporting">Windows amd64. Unsigned portable ZIP. Version 0.2.0-alpha.1.</p>
+        </div>
+        <div class="terminal-window" aria-label="kerminal terminal preview">
+          <div class="terminal-titlebar">
+            <span class="terminal-badge">k</span>
+            <span>kerminal</span>
+            <span class="terminal-controls">- [] x</span>
+          </div>
+          <pre><code>C:\Users\alex&gt; kerminal.exe --live --connect "Prod SSH"
+Opening saved session...
+
+[prod] ssh target redacted
+Last login: redacted
+
+[user@host ~]$ git status
+On branch main
+nothing to commit, working tree clean
+
+[user@host ~]$ _</code></pre>
+          <div class="terminal-status">
+            <span>SSH: redacted</span>
+            <span>UTF-8</span>
+            <span>120x40</span>
+          </div>
+        </div>
+      </section>
+
+      <section id="install" class="split-section">
+        <div>
+          <h2>Install</h2>
+          <p>Download the ZIP, extract it, and run <code>kerminal.exe</code>. There is no installer in alpha. Uninstall by deleting the extracted folder.</p>
+          <ol class="steps">
+            <li>Download <code>kerminal-windows-amd64.zip</code>.</li>
+            <li>Extract to <code>C:\Tools\kerminal</code> or another folder.</li>
+            <li>Run <code>kerminal.exe</code>.</li>
+            <li>Optional: add the folder to your user <code>PATH</code>.</li>
+          </ol>
+        </div>
+        <div class="code-panel">
+          <div class="panel-label">PowerShell</div>
+          <pre><code>Expand-Archive .\kerminal-windows-amd64.zip `
+  -DestinationPath C:\Tools\kerminal
+
+& C:\Tools\kerminal\kerminal.exe
+
+[Environment]::SetEnvironmentVariable(
+  "Path",
+  $env:Path + ";C:\Tools\kerminal",
+  "User"
+)</code></pre>
+        </div>
+      </section>
+
+      <section id="sessions" class="split-section">
+        <div>
+          <h2>SSH Sessions</h2>
+          <p>Create, edit, validate, import, export, and launch saved SSH sessions without editing JSON by hand.</p>
+          <ul class="check-list">
+            <li>OpenSSH command support</li>
+            <li>Host, user, port, identity file, and extra arguments</li>
+            <li>PuTTY registry import with skipped-entry reporting</li>
+            <li>Reconnect prompt on disconnected SSH tabs</li>
+          </ul>
+        </div>
+        <div class="code-panel">
+          <div class="panel-label">Session commands</div>
+          <pre><code>kerminal.exe --save-session `
+  --name "Prod SSH" `
+  --host example.com `
+  --user alice `
+  --port 22
+
+kerminal.exe --list-sessions
+kerminal.exe --validate-sessions
+kerminal.exe --live --connect "Prod SSH"</code></pre>
+        </div>
+      </section>
+
+      <section id="privacy" class="split-section">
+        <div>
+          <h2>Privacy-Safe Diagnostics</h2>
+          <p>Diagnostics are designed to help debug startup problems without collecting terminal output or credentials by default.</p>
+          <ul class="check-list">
+            <li>No successful startup frame capture unless you opt in</li>
+            <li>Crash reports redact SSH targets, usernames, emails, and key paths</li>
+            <li>Bug-report bundles exclude config, sessions, clipboard contents, and private keys</li>
+          </ul>
+        </div>
+        <div class="code-panel">
+          <div class="panel-label">Bug report</div>
+          <pre><code>kerminal.exe --bug-report-bundle `
+  --path .\kerminal-bug-report.zip
+
+# Optional local-only frame capture
+$env:KERMINAL_WRITE_DIAGNOSTIC_FRAMES = "1"</code></pre>
+        </div>
+      </section>
+
+      <section class="known-issues">
+        <div>
+          <h2>Known Alpha Limits</h2>
+          <p>alpha.1 is usable for testing, but it is not a finished terminal replacement yet.</p>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>Area</th>
+              <th>Limit</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Installer</td>
+              <td>Unsigned ZIP only</td>
+              <td>Alpha</td>
+            </tr>
+            <tr>
+              <td>UI</td>
+              <td>No GUI terminal window yet</td>
+              <td>Future</td>
+            </tr>
+            <tr>
+              <td>Runtime</td>
+              <td>Pipe fallback is less capable than ConPTY</td>
+              <td>Known</td>
+            </tr>
+            <tr>
+              <td>Platform</td>
+              <td>Windows amd64 only</td>
+              <td>Alpha</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div>
+        <span class="brand-mark">k</span>
+        <span>kerminal</span>
+      </div>
+      <a href="../README.md">README</a>
+      <a href="../RELEASE_NOTES.md">Release notes</a>
+      <a href="../docs/troubleshooting.md">Troubleshooting</a>
+    </footer>
+  </body>
+</html>

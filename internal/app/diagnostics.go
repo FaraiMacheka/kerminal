@@ -10,7 +10,11 @@ import (
 )
 
 func WriteCrashReport(kind string, err error, args []string, panicValue any) (string, error) {
-	reportDir := filepath.Join("build", "debug", "reports")
+	paths, pathErr := defaultPaths()
+	if pathErr != nil {
+		return "", pathErr
+	}
+	reportDir := paths.CrashReportDir
 	if mkErr := os.MkdirAll(reportDir, 0o755); mkErr != nil {
 		return "", fmt.Errorf("create report directory: %w", mkErr)
 	}
@@ -23,12 +27,12 @@ func WriteCrashReport(kind string, err error, args []string, panicValue any) (st
 	body.WriteString(fmt.Sprintf("time: %s\n", time.Now().Format(time.RFC3339)))
 	body.WriteString(fmt.Sprintf("version: %s\n", appVersion))
 	body.WriteString(fmt.Sprintf("kind: %s\n", kind))
-	body.WriteString(fmt.Sprintf("args: %s\n", strings.Join(args, " ")))
+	body.WriteString(fmt.Sprintf("args: %s\n", strings.Join(redactArgs(args), " ")))
 	if err != nil {
-		body.WriteString(fmt.Sprintf("error: %v\n", err))
+		body.WriteString(fmt.Sprintf("error: %s\n", sanitizeDiagnosticText(err.Error())))
 	}
 	if panicValue != nil {
-		body.WriteString(fmt.Sprintf("panic: %v\n", panicValue))
+		body.WriteString(fmt.Sprintf("panic: %s\n", sanitizeDiagnosticText(fmt.Sprint(panicValue))))
 	}
 	body.WriteString("\nstack:\n")
 	body.Write(debug.Stack())

@@ -29,4 +29,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: kerminal-windows-package
-          path: build/package/kerminal-windows-amd64.zip
+          path: |
+            build/package/kerminal-windows-amd64.zip
+            build/package/kerminal-windows-amd64.zip.sha256
