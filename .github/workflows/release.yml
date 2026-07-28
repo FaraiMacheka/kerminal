@@ -14,8 +14,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.24'
+          go-version: '1.25'
       - uses: dtolnay/rust-toolchain@stable
+      # tools\ is gitignored, so the C toolchain the scripts require is never
+      # part of a checkout and has to be provisioned here.
+      - name: Fetch C toolchain
+        shell: pwsh
+        run: .\scripts\fetch-toolchain.ps1
       - name: Build release package
         shell: pwsh
         run: .\scripts\package.ps1
