@@ -7,3 +7,10 @@ edition = "2021"
 crate-type = ["cdylib"]
 
 [dependencies]
+
+# Conservative release settings. `panic` is deliberately left at the default:
+# the core runs a reader thread behind a C ABI, and unwind behavior should not
+# change as a side effect of packaging.
+[profile.release]
+lto = "thin"
+strip = true
