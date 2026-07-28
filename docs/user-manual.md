@@ -15,12 +15,34 @@ installer yet.
 ## Install
 
 1. Download `kerminal-windows-amd64.zip`.
-2. Extract it to a folder, for example `C:\Tools\kerminal`.
-3. Run `kerminal.exe`.
-4. Optional: add the extracted folder to your user `PATH`.
+2. Right-click the ZIP, choose **Properties**, tick **Unblock**, then **OK**.
+3. Extract it to a folder, for example `C:\Tools\kerminal`.
+4. Run `kerminal.exe`.
+5. Optional: add the extracted folder to your user `PATH`.
 
 To uninstall, delete the extracted app folder. To remove saved sessions, config,
 and reports too, delete `%APPDATA%\Kerminal`.
+
+### Windows warns that it protected your PC
+
+Expected. kerminal is not code signed, so Windows SmartScreen warns about it.
+
+If you skipped the **Unblock** step above, or Windows still warns when you run
+`kerminal.exe`, choose **More info** and then **Run anyway**.
+
+Unblocking the ZIP *before* extracting is the better route, because Windows
+otherwise marks every extracted file individually and you may be prompted more
+than once.
+
+Only do this for a copy you downloaded from the official releases page. Verify
+the download against the published `kerminal-windows-amd64.zip.sha256` if you
+want to confirm it arrived intact:
+
+```powershell
+Get-FileHash .\kerminal-windows-amd64.zip -Algorithm SHA256
+```
+
+Compare the printed hash with the contents of the `.sha256` file.
 
 ## First Run
 
@@ -225,6 +247,8 @@ See `troubleshooting.md` for deeper runtime bootstrap details.
 ## Known Alpha Limits
 
 - No GUI terminal window yet.
+- Not code signed, so Windows SmartScreen warns on download and first run. See
+  [Install](#install) for how to get past it.
 - No signed installer yet.
 - Pipe fallback is less capable than ConPTY for full-screen terminal apps.
 - Cross-platform releases are not part of `alpha.1`.
