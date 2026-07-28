@@ -1,7 +1,11 @@
-LIBRARY gorustterm_core.dll
+LIBRARY gorustterm_core
 EXPORTS
     gort_core_version
     gort_session_new
+    gort_session_new_with_command
     gort_session_resize
+    gort_session_write_input
     gort_session_snapshot
+    gort_session_drain_scrollback
     gort_session_free
+    gort_last_error_message

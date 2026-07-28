@@ -1,11 +1,13 @@
 **Technical Specification: GoRustTerm**  
-**Cross-Platform Terminal Emulator (Go + Rust Hybrid) with Built-in SSH**  
+**Target Product Specification, Not Current Implementation**  
 
 **Version:** 1.1  
 **Date:** March 25, 2026  
 **Author:** Mufarowashe aka The Crusader
 **Target Platforms:** Windows, macOS, Linux (native binaries, single codebase)  
 **Goal:** Build a **usable**, modern, high-performance terminal emulator that fully replaces **PuTTY** for both local shells and remote SSH sessions, while leveraging **Go** for rapid high-level development and **Rust** for performance-critical low-level components.
+**Current repository status:** the checked-in code is an early Windows-first prototype. It proves Go-to-Rust session startup, resize/input/snapshot calls, JSON session persistence, and SSH command assembly. It does **not** yet implement the full cross-platform GUI terminal described below.
+
 
 ### 1. Overview
 GoRustTerm is a hybrid terminal emulator that combines:
@@ -73,9 +75,9 @@ It will be **production-usable** immediately: runs `vim`, `htop`, `git`, `tmux`,
 - Unchanged from v1.0: exports C ABI functions for terminal lifecycle.
 - PTY now accepts either local shell or pre-built SSH command from Go.
 
-**Go Application (`cmd/gorustterm/`) – NEW SSH FEATURES**
+**Go Application (`cmd/gorustterm/`) – TARGET SSH FEATURES**
 - **Connection Manager**: Dialog with fields (Host, User, Port, Identity file, Password (optional), Extra args).
-- **Saved Sessions**: Stored in `~/.gorustterm/sessions.toml` (import/export PuTTY .reg files planned).
+- **Saved Sessions**: Target design is a user-level persisted store. The current prototype writes JSON to `build\debug\sessions.json`.
 - **Quick Connect**: Keyboard shortcut + menu entry, exactly like PuTTY.
 - **Session Tabs**: Optional (Phase 3) – multiple SSH + local tabs in one window.
 - cgo header generated from Rust.
@@ -128,6 +130,7 @@ It will be **production-usable** immediately: runs `vim`, `htop`, `git`, `tmux`,
 - Aminal (Go terminal reference).
 - WezTerm session handling (inspiration for saved sessions).
 - `golang.org/x/crypto/ssh` examples.
+
 
 
 
