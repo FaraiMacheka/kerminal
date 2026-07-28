@@ -30,6 +30,10 @@ type Session struct {
 	bufBG     []uint32
 	bufAttrs  []uint16
 	bufWidths []uint8
+
+	// Scrollback drain buffers, likewise reused across calls.
+	drainChars   []uint32
+	drainLengths []uint32
 }
 
 // Column counts reported in the core's widths array.
@@ -267,6 +271,69 @@ func (s *Session) Snapshot() (Snapshot, error) {
 		GridLines:     gridLines,
 		Cells:         styledCells,
 	}, nil
+}
+
+// DrainScrollback removes and returns every line that has scrolled off the top
+// of the terminal since the previous call, in order. The second return value
+// counts lines the core had to discard because the caller fell too far behind;
+// it is normally zero.
+//
+// Lines arrive as finished text: wide-character continuation cells and
+// trailing blanks are already removed by the core.
+func (s *Session) DrainScrollback() ([]string, int, error) {
+	if s == nil || s.handle == nil {
+		return nil, 0, fmt.Errorf("session unavailable")
+	}
+
+	if len(s.drainChars) == 0 {
+		s.drainChars = make([]uint32, 64*1024)
+		s.drainLengths = make([]uint32, 4096)
+	}
+
+	var lines []string
+	dropped := 0
+	// Each pass takes whole lines that fit; loop until the core reports
+	// nothing left queued.
+	for {
+		var meta C.GortDrainMeta
+		result := int32(C.gort_session_drain_scrollback(
+			s.handle,
+			&meta,
+			(*C.uint32_t)(unsafe.Pointer(&s.drainChars[0])),
+			(*C.uint32_t)(unsafe.Pointer(&s.drainLengths[0])),
+			C.uintptr_t(len(s.drainChars)),
+			C.uintptr_t(len(s.drainLengths)),
+		))
+		if result != 0 {
+			return lines, dropped, fmt.Errorf("rust core scrollback drain failed: %d", result)
+		}
+		dropped += int(meta.dropped)
+
+		// A line longer than the buffer: grow to fit it and retry.
+		if meta.chars_needed > 0 {
+			s.drainChars = make([]uint32, int(meta.chars_needed))
+			continue
+		}
+
+		offset := 0
+		for i := 0; i < int(meta.lines_written); i++ {
+			length := int(s.drainLengths[i])
+			runes := make([]rune, length)
+			for j := 0; j < length; j++ {
+				runes[j] = rune(s.drainChars[offset+j])
+			}
+			offset += length
+			lines = append(lines, string(runes))
+		}
+
+		if meta.lines_pending == 0 {
+			return lines, dropped, nil
+		}
+		// Guard against a pathological case where no progress is made.
+		if meta.lines_written == 0 {
+			return lines, dropped, nil
+		}
+	}
 }
 
 func (s *Session) Close() error {

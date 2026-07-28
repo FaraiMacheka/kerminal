@@ -12,7 +12,7 @@ The first Rust-to-Go boundary should stay intentionally small.
 
 ## Current Surface
 
-Core ABI version: `4`.
+Core ABI version: `5`.
 
 - `gort_core_version`
 - `gort_session_new`
@@ -20,6 +20,7 @@ Core ABI version: `4`.
 - `gort_session_resize`
 - `gort_session_write_input`
 - `gort_session_snapshot`
+- `gort_session_drain_scrollback`
 - `gort_session_free`
 - `gort_last_error_message`
 
@@ -67,6 +68,49 @@ A short buffer is not an error. The call returns `0`, sets `meta.cells_len` to
 `0`, and reports the required size in `meta.cells_needed`; the caller grows its
 buffers and calls again. The Go bridge reuses its buffers across calls so the
 render loop does not allocate per frame.
+
+## Scrollback
+
+The core retains rows that scroll off the top of the screen; it does not
+reconstruct them from sampled screen state. Capture happens at two sites:
+`scroll_up`, and `resize` when a shrinking grid drops rows from the top.
+In-screen edits (`delete_lines`, `insert_lines`) are not captured.
+
+```c
+typedef struct GortDrainMeta {
+    uint32_t lines_written;
+    uint32_t chars_written;
+    uint32_t chars_needed;   /* next queued line, if it alone did not fit */
+    uint32_t lines_pending;  /* still queued after this call */
+    uint32_t dropped;        /* lost to queue overflow since last drain */
+} GortDrainMeta;
+
+int32_t gort_session_drain_scrollback(GortSessionHandle* handle,
+                                      GortDrainMeta* meta,
+                                      uint32_t* out_chars,
+                                      uint32_t* out_line_lengths,
+                                      uintptr_t chars_cap,
+                                      uintptr_t lines_cap);
+```
+
+Drain removes what it returns. Lines are flattened codepoints concatenated into
+`out_chars`, with `out_line_lengths[i]` giving line `i`'s length. As many whole
+lines as fit are written and the rest stay queued, so callers loop while
+`lines_pending` is non-zero. A single line larger than `chars_cap` writes
+nothing and reports `chars_needed`, the same grow-and-retry contract the
+snapshot call uses. Wide-character continuation cells and trailing blanks are
+already removed, so the caller receives finished text.
+
+The queue is bounded (`HISTORY_LIMIT`). Overflow drops the oldest rows and
+reports the count in `dropped`, so a consumer that falls behind learns about
+the loss rather than silently missing output.
+
+## Alternate Screen
+
+`?1049`, `?1047`, and `?47` switch to a second grid, saving and restoring the
+primary grid, cursor, and style. **Scrollback is not captured while the
+alternate screen is active**, so full-screen programs do not flood history with
+redraw frames.
 
 ## Current Runtime Notes
 

@@ -3,6 +3,7 @@
 package termcore
 
 import (
+	"fmt"
 	"os/exec"
 	"strings"
 	"testing"
@@ -96,6 +97,150 @@ func TestSnapshotDeliversGridBeyondOldCellCap(t *testing.T) {
 	}
 	if got := len(snapshot.GridLines); got != rows {
 		t.Fatalf("snapshot delivered %d grid lines, want %d", got, rows)
+	}
+}
+
+func TestScrollbackRetainsEveryLineOfAFastBurst(t *testing.T) {
+	const total = 500
+	runtime := mustLoadRuntime(t)
+	// Emit far more lines than fit on screen, as fast as the shell will go.
+	// Under snapshot-diff inference most of these were unrecoverable.
+	command := strings.Join([]string{
+		"[Console]::OutputEncoding=[Text.UTF8Encoding]::UTF8",
+		"1..500 | ForEach-Object { Write-Output ('BURST{0:D3}' -f $_) }",
+		"Write-Output 'BURST_DONE'",
+	}, "; ")
+	session := mustCommandSession(t, runtime, "powershell.exe", "-NoLogo", "-NoProfile", "-Command", command)
+	defer session.Close()
+
+	if err := session.Resize(24, 80); err != nil {
+		t.Fatalf("Resize() error = %v", err)
+	}
+
+	// Drain continuously while the burst runs, exactly as the live loop does.
+	seen := make([]string, 0, total+64)
+	deadline := time.Now().Add(20 * time.Second)
+	done := false
+	for time.Now().Before(deadline) && !done {
+		lines, dropped, err := session.DrainScrollback()
+		if err != nil {
+			t.Fatalf("DrainScrollback() error = %v", err)
+		}
+		if dropped != 0 {
+			t.Fatalf("core dropped %d scrollback line(s)", dropped)
+		}
+		seen = append(seen, lines...)
+
+		snapshot, err := session.Snapshot()
+		if err != nil {
+			t.Fatalf("Snapshot() error = %v", err)
+		}
+		for _, line := range append(append([]string(nil), seen...), snapshot.GridLines...) {
+			if strings.Contains(line, "BURST_DONE") {
+				done = true
+				break
+			}
+		}
+		if !done {
+			time.Sleep(waitStep)
+		}
+	}
+	if !done {
+		t.Fatalf("burst did not complete in time; captured %d scrollback line(s)", len(seen))
+	}
+
+	// Final drain, then combine history with whatever is still on screen.
+	tail, _, err := session.DrainScrollback()
+	if err != nil {
+		t.Fatalf("final DrainScrollback() error = %v", err)
+	}
+	seen = append(seen, tail...)
+	snapshot, err := session.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot() error = %v", err)
+	}
+	all := append(seen, snapshot.GridLines...)
+
+	present := make(map[string]bool, len(all))
+	for _, line := range all {
+		for _, field := range strings.Fields(line) {
+			present[field] = true
+		}
+	}
+	var missing []string
+	for i := 1; i <= total; i++ {
+		marker := fmt.Sprintf("BURST%03d", i)
+		if !present[marker] {
+			missing = append(missing, marker)
+		}
+	}
+	if len(missing) > 0 {
+		show := missing
+		if len(show) > 10 {
+			show = show[:10]
+		}
+		t.Fatalf("%d of %d burst lines were lost (first missing: %v); captured %d scrollback lines",
+			len(missing), total, show, len(seen))
+	}
+
+	// A 24-row screen can hold only a fraction of the burst, so the bulk must
+	// have come from retained scrollback. Without this the test could pass on
+	// the visible grid alone and prove nothing.
+	if len(seen) < total-int(snapshot.CellRows)-16 {
+		t.Fatalf("only %d line(s) came from scrollback; the screen cannot account for %d markers",
+			len(seen), total)
+	}
+	t.Logf("recovered %d line(s) from scrollback, %d rows on screen", len(seen), snapshot.CellRows)
+}
+
+func TestAlternateScreenOutputStaysOutOfScrollback(t *testing.T) {
+	runtime := mustLoadRuntime(t)
+	// Write real output, then switch to the alternate screen and scroll
+	// heavily there, as a full-screen program would.
+	command := strings.Join([]string{
+		"[Console]::OutputEncoding=[Text.UTF8Encoding]::UTF8",
+		"1..60 | ForEach-Object { Write-Output ('REAL{0:D3}' -f $_) }",
+		"Write-Output ([char]27 + '[?1049h')",
+		"1..60 | ForEach-Object { Write-Output ('TUINOISE{0:D3}' -f $_) }",
+		"Write-Output ([char]27 + '[?1049l')",
+		"Write-Output 'ALT_DONE'",
+	}, "; ")
+	session := mustCommandSession(t, runtime, "powershell.exe", "-NoLogo", "-NoProfile", "-Command", command)
+	defer session.Close()
+
+	if err := session.Resize(24, 80); err != nil {
+		t.Fatalf("Resize() error = %v", err)
+	}
+
+	var history []string
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		lines, _, err := session.DrainScrollback()
+		if err != nil {
+			t.Fatalf("DrainScrollback() error = %v", err)
+		}
+		history = append(history, lines...)
+		snapshot, err := session.Snapshot()
+		if err != nil {
+			t.Fatalf("Snapshot() error = %v", err)
+		}
+		if !snapshot.Running {
+			break
+		}
+		time.Sleep(waitStep)
+	}
+	tail, _, err := session.DrainScrollback()
+	if err != nil {
+		t.Fatalf("final DrainScrollback() error = %v", err)
+	}
+	history = append(history, tail...)
+
+	joined := strings.Join(history, "\n")
+	if strings.Contains(joined, "TUINOISE") {
+		t.Fatalf("alternate-screen output leaked into scrollback history")
+	}
+	if !strings.Contains(joined, "REAL001") {
+		t.Fatalf("real pre-alt-screen output missing from scrollback; captured %d lines", len(history))
 	}
 }
 

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
@@ -10,6 +11,12 @@ const PREVIEW_LIMIT: usize = 512;
 const WIDTH_CONT: u8 = 0;
 const WIDTH_NARROW: u8 = 1;
 const WIDTH_WIDE: u8 = 2;
+
+/// Upper bound on rows held in the pending-scrollback queue. The consumer
+/// drains every frame, so this only needs to absorb bursts; it exists so a
+/// stalled consumer degrades (with a reported drop count) instead of growing
+/// the queue without limit.
+const HISTORY_LIMIT: usize = 20_000;
 
 const ATTR_BOLD: u16 = 1 << 0;
 const ATTR_ITALIC: u16 = 1 << 1;
@@ -80,6 +87,21 @@ pub struct GortSnapshotMeta {
     /// exceeds the capacity the caller passed, nothing is written and the
     /// caller should grow its buffers and call again.
     cells_needed: u32,
+}
+
+/// Result of a scrollback drain. Lines are returned as flattened codepoints
+/// plus a parallel array of per-line lengths.
+#[repr(C)]
+pub struct GortDrainMeta {
+    lines_written: u32,
+    chars_written: u32,
+    /// Codepoints the next queued line needs, set only when that line alone
+    /// exceeded the capacity offered. Zero otherwise.
+    chars_needed: u32,
+    /// Lines still queued after this call.
+    lines_pending: u32,
+    /// Lines lost to queue overflow since the previous drain.
+    dropped: u32,
 }
 
 /// Returns the column count a codepoint occupies: 2 for East Asian
@@ -385,6 +407,22 @@ struct TerminalState {
     pending_wrap: bool,
     style: Style,
     grid: Vec<Vec<Cell>>,
+    /// Rows that have scrolled off the top, awaiting drain by the consumer,
+    /// already flattened to codepoints and trimmed. Storing text rather than
+    /// full `Cell` rows keeps a queued row proportional to its content instead
+    /// of to the terminal width. Bridging the poll interval only needs a few
+    /// frames' worth, but the queue is bounded so a stalled consumer degrades
+    /// rather than growing without limit.
+    history: VecDeque<Vec<u32>>,
+    /// Rows lost to `history` overflow since the last drain, so loss is
+    /// reported to the consumer rather than happening silently.
+    history_dropped: u32,
+    /// Set while the alternate screen is active. Holds the primary grid so it
+    /// can be restored when a full-screen program exits. Scrollback is not
+    /// captured while this is `Some`.
+    alt_grid: Option<Vec<Vec<Cell>>>,
+    alt_saved_cursor: Cursor,
+    alt_saved_style: Style,
 }
 
 impl TerminalState {
@@ -400,7 +438,51 @@ impl TerminalState {
             pending_wrap: false,
             style: Style::default(),
             grid: vec![vec![Cell::blank(); cols]; rows],
+            history: VecDeque::new(),
+            history_dropped: 0,
+            alt_grid: None,
+            alt_saved_cursor: Cursor { row: 0, col: 0 },
+            alt_saved_style: Style::default(),
         }
+    }
+
+    /// Records a row that has scrolled off the top. Rows produced while the
+    /// alternate screen is active are discarded: a full-screen program's
+    /// redraws are not history.
+    fn push_history(&mut self, row: Vec<Cell>) {
+        if self.alt_grid.is_some() {
+            return;
+        }
+        if self.history.len() >= HISTORY_LIMIT {
+            self.history.pop_front();
+            self.history_dropped = self.history_dropped.saturating_add(1);
+        }
+        self.history.push_back(Self::flatten_history_row(&row));
+    }
+
+    fn enter_alt_screen(&mut self) {
+        if self.alt_grid.is_some() {
+            return;
+        }
+        self.alt_saved_cursor = self.cursor;
+        self.alt_saved_style = self.style;
+        let primary = std::mem::replace(&mut self.grid, vec![vec![Cell::blank(); self.cols]; self.rows]);
+        self.alt_grid = Some(primary);
+        self.cursor = Cursor { row: 0, col: 0 };
+        self.pending_wrap = false;
+    }
+
+    fn leave_alt_screen(&mut self) {
+        let Some(primary) = self.alt_grid.take() else {
+            return;
+        };
+        self.grid = primary;
+        self.cursor = self.alt_saved_cursor;
+        self.style = self.alt_saved_style;
+        self.pending_wrap = false;
+        // The saved grid predates any resize that happened while the
+        // alternate screen was active.
+        self.resize(self.rows as u16, self.cols as u16);
     }
 
     fn resize(&mut self, rows: u16, cols: u16) {
@@ -408,8 +490,12 @@ impl TerminalState {
         let cols = cols.max(1) as usize;
 
         if self.grid.len() > rows {
+            // Rows removed from the top of a shrinking grid have scrolled off
+            // and belong in history, same as a scroll_up eviction.
             let drain = self.grid.len() - rows;
-            self.grid.drain(..drain);
+            for evicted in self.grid.drain(..drain).collect::<Vec<_>>() {
+                self.push_history(evicted);
+            }
         }
         while self.grid.len() < rows {
             self.grid.push(vec![Cell::blank(); self.cols]);
@@ -459,6 +545,52 @@ impl TerminalState {
             attrs,
             widths,
         }
+    }
+
+    /// Flattens a queued row into codepoints, skipping wide-character
+    /// continuation cells and trailing blanks so the consumer receives
+    /// finished text.
+    fn flatten_history_row(row: &[Cell]) -> Vec<u32> {
+        let mut chars: Vec<u32> = row
+            .iter()
+            .filter(|cell| cell.width != WIDTH_CONT)
+            .map(|cell| cell.ch as u32)
+            .collect();
+        while chars.last() == Some(&(' ' as u32)) {
+            chars.pop();
+        }
+        chars
+    }
+
+    /// Removes and returns as many whole queued rows as fit within
+    /// `chars_cap` and `lines_cap`, along with the drop count. Rows that do
+    /// not fit stay queued for the next call.
+    ///
+    /// Returns `(lines, dropped, chars_needed)`. A non-zero `chars_needed`
+    /// means the next queued row alone exceeds `chars_cap` and the caller must
+    /// grow its buffer; nothing was removed in that case.
+    fn drain_history(&mut self, chars_cap: usize, lines_cap: usize) -> (Vec<Vec<u32>>, u32, usize) {
+        let dropped = std::mem::take(&mut self.history_dropped);
+        let mut lines = Vec::new();
+        let mut used = 0_usize;
+
+        while lines.len() < lines_cap {
+            let Some(front) = self.history.front() else {
+                break;
+            };
+            if used + front.len() > chars_cap {
+                if lines.is_empty() && front.len() > chars_cap {
+                    // A single row cannot fit; report the requirement so the
+                    // caller can grow rather than stalling forever.
+                    return (lines, dropped, front.len());
+                }
+                break;
+            }
+            used += front.len();
+            lines.push(self.history.pop_front().expect("front checked above"));
+        }
+
+        (lines, dropped, 0)
     }
 
     /// Blanks the other half of a double-width pair when a write lands on
@@ -573,7 +705,8 @@ impl TerminalState {
     fn scroll_up(&mut self, count: usize) {
         for _ in 0..count.max(1) {
             if !self.grid.is_empty() {
-                self.grid.remove(0);
+                let evicted = self.grid.remove(0);
+                self.push_history(evicted);
                 self.grid.push(vec![Cell::blank(); self.cols]);
             }
         }
@@ -959,10 +1092,18 @@ impl VtParser {
                 if params.contains(&25) {
                     term.cursor_visible = true;
                 }
+                // 1049 is the modern alternate screen; 1047 and 47 are the
+                // legacy forms still emitted by older programs.
+                if params.contains(&1049) || params.contains(&1047) || params.contains(&47) {
+                    term.enter_alt_screen();
+                }
             }
             (true, 'l') => {
                 if params.contains(&25) {
                     term.cursor_visible = false;
+                }
+                if params.contains(&1049) || params.contains(&1047) || params.contains(&47) {
+                    term.leave_alt_screen();
                 }
             }
             _ => {}
@@ -972,7 +1113,7 @@ impl VtParser {
 
 #[cfg(windows)]
 mod platform {
-    use super::{append_output, clear_bootstrap_error, command_line_from_args, parse_command_args, set_bootstrap_error, tail_at_boundary, Arc, GortSessionHandle, GortSnapshotMeta, GridSnapshot, Mutex, PREVIEW_LIMIT, TerminalState, VtParser};
+    use super::{append_output, clear_bootstrap_error, command_line_from_args, parse_command_args, set_bootstrap_error, tail_at_boundary, Arc, GortDrainMeta, GortSessionHandle, GortSnapshotMeta, GridSnapshot, Mutex, PREVIEW_LIMIT, TerminalState, VtParser};
     use std::ffi::{c_void, OsStr};
     use std::mem::{size_of, zeroed};
     use std::os::windows::ffi::OsStrExt;
@@ -1746,6 +1887,58 @@ mod platform {
         0
     }
 
+    pub extern "C" fn gort_session_drain_scrollback(
+        handle: *mut GortSessionHandle,
+        meta: *mut GortDrainMeta,
+        out_chars: *mut u32,
+        out_line_lengths: *mut u32,
+        chars_cap: usize,
+        lines_cap: usize,
+    ) -> i32 {
+        let Some(state) = session_state_mut(handle) else {
+            return -1;
+        };
+        if meta.is_null() || out_chars.is_null() || out_line_lengths.is_null() {
+            return -2;
+        }
+
+        let terminal = match &state.backend {
+            Backend::Conpty(backend) => &backend.terminal,
+            Backend::Pipe(backend) => &backend.terminal,
+        };
+        let Ok(mut terminal) = terminal.lock() else {
+            return -3;
+        };
+
+        let (lines, dropped, chars_needed) = terminal.drain_history(chars_cap, lines_cap);
+        let pending = terminal.history.len() as u32;
+        drop(terminal);
+
+        let mut flat: Vec<u32> = Vec::new();
+        let mut lengths: Vec<u32> = Vec::with_capacity(lines.len());
+        for line in &lines {
+            lengths.push(line.len() as u32);
+            flat.extend_from_slice(line);
+        }
+
+        unsafe {
+            (*meta).lines_written = lines.len() as u32;
+            (*meta).chars_written = flat.len() as u32;
+            (*meta).chars_needed = chars_needed as u32;
+            (*meta).lines_pending = pending;
+            (*meta).dropped = dropped;
+
+            if !flat.is_empty() {
+                std::ptr::copy_nonoverlapping(flat.as_ptr(), out_chars, flat.len());
+            }
+            if !lengths.is_empty() {
+                std::ptr::copy_nonoverlapping(lengths.as_ptr(), out_line_lengths, lengths.len());
+            }
+        }
+
+        0
+    }
+
     pub extern "C" fn gort_session_free(handle: *mut GortSessionHandle) {
         if handle.is_null() {
             return;
@@ -1800,14 +1993,27 @@ mod platform {
         -1
     }
 
+    pub extern "C" fn gort_session_drain_scrollback(
+        _handle: *mut GortSessionHandle,
+        _meta: *mut GortDrainMeta,
+        _out_chars: *mut u32,
+        _out_line_lengths: *mut u32,
+        _chars_cap: usize,
+        _lines_cap: usize,
+    ) -> i32 {
+        -1
+    }
+
     pub extern "C" fn gort_session_free(_handle: *mut GortSessionHandle) {}
 }
 
 #[no_mangle]
 pub extern "C" fn gort_core_version() -> u32 {
     // 4: snapshot carries full Unicode codepoints and cell widths through
-    // caller-provided buffers instead of a fixed 4096-byte cell array.
-    4
+    //    caller-provided buffers instead of a fixed 4096-byte cell array.
+    // 5: adds gort_session_drain_scrollback; the core retains scrolled-off
+    //    rows and supports the alternate screen.
+    5
 }
 
 /// Copies the last session-bootstrap failure message (UTF-8, not NUL-terminated)
@@ -1862,6 +2068,18 @@ pub extern "C" fn gort_session_snapshot(
     platform::gort_session_snapshot(
         handle, meta, out_chars, out_fg, out_bg, out_attrs, out_widths, cell_cap,
     )
+}
+
+#[no_mangle]
+pub extern "C" fn gort_session_drain_scrollback(
+    handle: *mut GortSessionHandle,
+    meta: *mut GortDrainMeta,
+    out_chars: *mut u32,
+    out_line_lengths: *mut u32,
+    chars_cap: usize,
+    lines_cap: usize,
+) -> i32 {
+    platform::gort_session_drain_scrollback(handle, meta, out_chars, out_line_lengths, chars_cap, lines_cap)
 }
 
 #[no_mangle]
@@ -2032,6 +2250,164 @@ mod tests {
         assert_eq!(grid.widths.len(), 4800);
         // The character on the final row survives the round trip.
         assert_eq!(char::from_u32(grid.chars[4799]), Some('z'));
+    }
+
+    #[test]
+    fn scrolled_off_rows_are_retained_in_history() {
+        let mut term = TerminalState::new(2, 10);
+        let mut parser = VtParser::new();
+        // Four lines through a two-row screen: the first two scroll off.
+        parser.feed(&mut term, b"one\r\ntwo\r\nthree\r\nfour");
+
+        let (lines, dropped, needed) = term.drain_history(4096, 64);
+        assert_eq!(dropped, 0);
+        assert_eq!(needed, 0);
+        let text: Vec<String> = lines
+            .iter()
+            .map(|line| line.iter().filter_map(|c| char::from_u32(*c)).collect())
+            .collect();
+        assert_eq!(text, vec!["one".to_string(), "two".to_string()]);
+    }
+
+    #[test]
+    fn draining_history_empties_the_queue() {
+        let mut term = TerminalState::new(2, 10);
+        let mut parser = VtParser::new();
+        parser.feed(&mut term, b"a\r\nb\r\nc\r\nd");
+
+        let (first, _, _) = term.drain_history(4096, 64);
+        assert_eq!(first.len(), 2);
+        // A second drain with nothing new returns nothing.
+        let (second, _, _) = term.drain_history(4096, 64);
+        assert!(second.is_empty());
+    }
+
+    #[test]
+    fn drain_respects_line_capacity_and_reports_pending() {
+        let mut term = TerminalState::new(2, 10);
+        let mut parser = VtParser::new();
+        parser.feed(&mut term, b"a\r\nb\r\nc\r\nd\r\ne");
+
+        // Three rows scrolled off; ask for one at a time.
+        let (batch, _, _) = term.drain_history(4096, 1);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(term.history.len(), 2);
+    }
+
+    #[test]
+    fn drain_reports_requirement_when_a_single_line_cannot_fit() {
+        let mut term = TerminalState::new(2, 40);
+        let mut parser = VtParser::new();
+        parser.feed(&mut term, b"0123456789012345678901234567890123456789\r\nx\r\ny");
+
+        // A capacity far below the first queued line's length.
+        let (lines, _, needed) = term.drain_history(4, 64);
+        assert!(lines.is_empty());
+        assert!(needed > 4, "expected a required size above the cap, got {needed}");
+        // Nothing was consumed, so a retry with room still yields the line.
+        let (retry, _, needed_again) = term.drain_history(4096, 64);
+        assert_eq!(needed_again, 0);
+        assert!(!retry.is_empty());
+    }
+
+    #[test]
+    fn history_overflow_is_bounded_and_reported() {
+        let mut term = TerminalState::new(2, 4);
+        for _ in 0..(super::HISTORY_LIMIT + 25) {
+            term.scroll_up(1);
+        }
+
+        assert_eq!(term.history.len(), super::HISTORY_LIMIT);
+        let (_, dropped, _) = term.drain_history(usize::MAX, usize::MAX);
+        assert_eq!(dropped, 25);
+    }
+
+    #[test]
+    fn alternate_screen_does_not_pollute_history() {
+        let mut term = TerminalState::new(2, 10);
+        let mut parser = VtParser::new();
+        parser.feed(&mut term, b"real1\r\nreal2\r\nreal3");
+        let (before, _, _) = term.drain_history(4096, 64);
+        assert_eq!(before.len(), 1);
+
+        // Enter the alternate screen and scroll heavily, as a TUI would.
+        parser.feed(&mut term, b"\x1b[?1049h");
+        parser.feed(&mut term, b"tui1\r\ntui2\r\ntui3\r\ntui4\r\ntui5");
+        let (during, _, _) = term.drain_history(4096, 64);
+        assert!(during.is_empty(), "alternate screen output leaked into history: {during:?}");
+    }
+
+    #[test]
+    fn leaving_alternate_screen_restores_the_primary_grid() {
+        let mut term = TerminalState::new(3, 10);
+        let mut parser = VtParser::new();
+        parser.feed(&mut term, b"shell");
+        assert_eq!(term.grid[0][0].ch, 's');
+
+        parser.feed(&mut term, b"\x1b[?1049h");
+        parser.feed(&mut term, b"TUI");
+        assert_eq!(term.grid[0][0].ch, 'T');
+
+        parser.feed(&mut term, b"\x1b[?1049l");
+        // The shell view is back, not the TUI's drawing.
+        assert_eq!(term.grid[0][0].ch, 's');
+        assert_eq!(term.grid[0][1].ch, 'h');
+    }
+
+    #[test]
+    fn legacy_alternate_screen_codes_are_handled() {
+        let mut term = TerminalState::new(3, 10);
+        let mut parser = VtParser::new();
+        parser.feed(&mut term, b"base");
+
+        parser.feed(&mut term, b"\x1b[?47h");
+        assert!(term.alt_grid.is_some());
+        parser.feed(&mut term, b"\x1b[?47l");
+        assert!(term.alt_grid.is_none());
+        assert_eq!(term.grid[0][0].ch, 'b');
+    }
+
+    #[test]
+    fn drained_lines_skip_wide_continuation_cells() {
+        let mut term = TerminalState::new(2, 10);
+        let mut parser = VtParser::new();
+        parser.feed(&mut term, "漢字\r\nx\r\ny".as_bytes());
+
+        let (lines, _, _) = term.drain_history(4096, 64);
+        let first: String = lines[0].iter().filter_map(|c| char::from_u32(*c)).collect();
+        // Two glyphs, not two glyphs plus two blank continuation columns.
+        assert_eq!(first, "漢字");
+    }
+
+    #[test]
+    fn shrinking_resize_captures_the_rows_it_drops() {
+        let mut term = TerminalState::new(4, 10);
+        let mut parser = VtParser::new();
+        parser.feed(&mut term, b"r1\r\nr2\r\nr3\r\nr4");
+        // Nothing has scrolled yet on a 4-row screen.
+        let (before, _, _) = term.drain_history(4096, 64);
+        assert!(before.is_empty());
+
+        term.resize(2, 10);
+        let (after, _, _) = term.drain_history(4096, 64);
+        let text: Vec<String> = after
+            .iter()
+            .map(|line| line.iter().filter_map(|c| char::from_u32(*c)).collect())
+            .collect();
+        assert_eq!(text, vec!["r1".to_string(), "r2".to_string()]);
+    }
+
+    #[test]
+    fn in_screen_line_edits_do_not_enter_history() {
+        let mut term = TerminalState::new(4, 10);
+        let mut parser = VtParser::new();
+        parser.feed(&mut term, b"a\r\nb\r\nc\r\nd");
+        let _ = term.drain_history(4096, 64);
+
+        // Delete-line and insert-line are edits within the screen, not scroll.
+        parser.feed(&mut term, b"\x1b[H\x1b[M\x1b[L");
+        let (lines, _, _) = term.drain_history(4096, 64);
+        assert!(lines.is_empty(), "line edits leaked into history: {lines:?}");
     }
 
     #[test]

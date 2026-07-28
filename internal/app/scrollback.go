@@ -13,17 +13,16 @@ func newScrollbackBuffer(capacity int) *scrollbackBuffer {
     return &scrollbackBuffer{capacity: capacity}
 }
 
-func (b *scrollbackBuffer) Update(lines []string, rows int) {
-    normalized := normalizeLines(lines, rows)
-    if rows > 0 && len(b.current) == rows {
-        for shift := 1; shift <= rows; shift++ {
-            if sameLines(b.current[shift:], normalized[:rows-shift]) {
-                b.appendHistory(b.current[:shift]...)
-                break
-            }
-        }
-    }
-    b.current = normalized
+// Append records lines that have scrolled off the top. The terminal core
+// reports these exactly, so no inference is involved and no line is lost when
+// output arrives faster than the poll interval.
+func (b *scrollbackBuffer) Append(lines ...string) {
+    b.appendHistory(lines...)
+}
+
+// SetCurrent replaces the visible screen contents.
+func (b *scrollbackBuffer) SetCurrent(lines []string, rows int) {
+    b.current = normalizeLines(lines, rows)
 }
 
 func (b *scrollbackBuffer) Combined() []string {
@@ -85,16 +84,4 @@ func normalizeLines(lines []string, rows int) []string {
     }
     copy(out[rows-(len(lines)-start):], lines[start:])
     return out
-}
-
-func sameLines(a, b []string) bool {
-    if len(a) != len(b) {
-        return false
-    }
-    for i := range a {
-        if a[i] != b[i] {
-            return false
-        }
-    }
-    return true
 }

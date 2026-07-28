@@ -71,6 +71,10 @@ func (s *Session) Snapshot() (Snapshot, error) {
 	return Snapshot{}, fmt.Errorf("termcore unavailable")
 }
 
+func (s *Session) DrainScrollback() ([]string, int, error) {
+	return nil, 0, fmt.Errorf("termcore unavailable")
+}
+
 func (s *Session) Close() error {
 	return nil
 }

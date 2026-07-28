@@ -50,6 +50,32 @@ int32_t gort_session_snapshot(GortSessionHandle* handle,
                               uint8_t* out_widths,
                               uintptr_t cell_cap);
 
+/* Result of a scrollback drain. */
+typedef struct GortDrainMeta {
+    uint32_t lines_written;
+    uint32_t chars_written;
+    /* Codepoints the next queued line needs, set only when that line alone
+     * exceeded the capacity offered. Zero otherwise. */
+    uint32_t chars_needed;
+    /* Lines still queued after this call. */
+    uint32_t lines_pending;
+    /* Lines lost to queue overflow since the previous drain. */
+    uint32_t dropped;
+} GortDrainMeta;
+
+/* Removes as many whole scrolled-off lines as fit and writes them to the
+ * caller's buffers: out_chars receives all codepoints concatenated, and
+ * out_line_lengths[i] gives the length of line i. Lines that do not fit stay
+ * queued; loop while meta.lines_pending is non-zero. If a single line exceeds
+ * chars_cap, nothing is written and meta.chars_needed reports the requirement.
+ * Wide-character continuation cells and trailing blanks are already removed. */
+int32_t gort_session_drain_scrollback(GortSessionHandle* handle,
+                                      GortDrainMeta* meta,
+                                      uint32_t* out_chars,
+                                      uint32_t* out_line_lengths,
+                                      uintptr_t chars_cap,
+                                      uintptr_t lines_cap);
+
 void gort_session_free(GortSessionHandle* handle);
 uintptr_t gort_last_error_message(uint8_t* buf, uintptr_t cap);
 

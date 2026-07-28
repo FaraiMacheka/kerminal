@@ -6,5 +6,6 @@ EXPORTS
     gort_session_resize
     gort_session_write_input
     gort_session_snapshot
+    gort_session_drain_scrollback
     gort_session_free
     gort_last_error_message
