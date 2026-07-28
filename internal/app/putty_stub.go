@@ -3,12 +3,12 @@
 package app
 
 import (
-    "fmt"
+	"fmt"
 
-    "gorustterm/internal/session"
+	"gorustterm/internal/session"
 )
 
-func importPuTTYSessions(store session.Store) (int, error) {
-    _ = store
-    return 0, fmt.Errorf("PuTTY import is currently supported only on Windows")
+func importPuTTYSessions(store session.Store) (puttyImportResult, error) {
+	_ = store
+	return puttyImportResult{}, fmt.Errorf("PuTTY import is currently supported only on Windows")
 }
