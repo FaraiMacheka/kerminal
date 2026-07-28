@@ -34,3 +34,74 @@ func TestANSIIncludesStylesAndCursor(t *testing.T) {
 		}
 	}
 }
+
+func TestANSIPreservesNonASCII(t *testing.T) {
+	snapshot := termcore.Snapshot{
+		CellRows: 1,
+		CellCols: 4,
+		Cells: []termcore.StyledCell{
+			{Char: '└', FG: colorDefault, BG: colorDefault},
+			{Char: '─', FG: colorDefault, BG: colorDefault},
+			{Char: 'é', FG: colorDefault, BG: colorDefault},
+			{Char: '£', FG: colorDefault, BG: colorDefault},
+		},
+	}
+
+	frame, err := ANSI(snapshot)
+	if err != nil {
+		t.Fatalf("ANSI returned error: %v", err)
+	}
+	if got := strings.Join(frame.Lines, "|"); got != "└─é£" {
+		t.Fatalf("non-ASCII characters were not preserved: %q", got)
+	}
+	if !strings.Contains(frame.ANSI, "└─é£") {
+		t.Fatalf("rendered ANSI dropped non-ASCII characters: %q", frame.ANSI)
+	}
+}
+
+func TestANSISkipsWideContinuationCells(t *testing.T) {
+	// A wide glyph plus its continuation column, then a narrow character.
+	snapshot := termcore.Snapshot{
+		CellRows: 1,
+		CellCols: 3,
+		Cells: []termcore.StyledCell{
+			{Char: '漢', FG: colorDefault, BG: colorDefault},
+			{Char: ' ', FG: colorDefault, BG: colorDefault, Continuation: true},
+			{Char: 'a', FG: colorDefault, BG: colorDefault},
+		},
+	}
+
+	frame, err := ANSI(snapshot)
+	if err != nil {
+		t.Fatalf("ANSI returned error: %v", err)
+	}
+	if got := strings.Join(frame.Lines, "|"); got != "漢a" {
+		t.Fatalf("expected the wide glyph emitted once, got %q", got)
+	}
+	if count := strings.Count(frame.ANSI, "漢"); count != 1 {
+		t.Fatalf("wide glyph emitted %d times, want 1: %q", count, frame.ANSI)
+	}
+}
+
+func TestANSIRendersGridBeyondOldCellCap(t *testing.T) {
+	// 120x40 = 4800 cells, past the removed 4096-cell ceiling. The final row
+	// used to be blank because the core truncated the grid in transport.
+	const cols, rows = 120, 40
+	cells := make([]termcore.StyledCell, 0, cols*rows)
+	for i := 0; i < cols*rows; i++ {
+		cells = append(cells, termcore.StyledCell{Char: ' ', FG: colorDefault, BG: colorDefault})
+	}
+	cells[cols*rows-1].Char = 'z'
+
+	frame, err := ANSI(termcore.Snapshot{CellRows: rows, CellCols: cols, Cells: cells})
+	if err != nil {
+		t.Fatalf("ANSI returned error: %v", err)
+	}
+	if len(frame.Lines) != rows {
+		t.Fatalf("expected %d rendered lines, got %d", rows, len(frame.Lines))
+	}
+	last := frame.Lines[rows-1]
+	if !strings.HasSuffix(last, "z") {
+		t.Fatalf("final row lost its content: %q", last)
+	}
+}

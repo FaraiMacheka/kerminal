@@ -3,7 +3,13 @@ use std::sync::{Arc, Mutex};
 
 const OUTPUT_LIMIT: usize = 16384;
 const PREVIEW_LIMIT: usize = 512;
-const CELL_LIMIT: usize = 4096;
+
+/// Cell width classes carried in the snapshot `widths` array.
+/// `WIDTH_CONT` marks the second column of a double-width character; the
+/// renderer must skip it or the character prints twice.
+const WIDTH_CONT: u8 = 0;
+const WIDTH_NARROW: u8 = 1;
+const WIDTH_WIDE: u8 = 2;
 
 const ATTR_BOLD: u16 = 1 << 0;
 const ATTR_ITALIC: u16 = 1 << 1;
@@ -52,8 +58,11 @@ pub struct GortSessionHandle {
     opaque: *mut c_void,
 }
 
+/// Fixed-size snapshot metadata. The cell grid itself travels through
+/// caller-provided buffers so it has no size ceiling; see
+/// `gort_session_snapshot`.
 #[repr(C)]
-pub struct GortSnapshot {
+pub struct GortSnapshotMeta {
     rows: u16,
     cols: u16,
     cursor_row: u16,
@@ -65,11 +74,59 @@ pub struct GortSnapshot {
     preview: [u8; PREVIEW_LIMIT],
     cell_rows: u16,
     cell_cols: u16,
+    /// Cells actually written to the caller's buffers this call.
     cells_len: u32,
-    cells: [u8; CELL_LIMIT],
-    cell_fg: [u32; CELL_LIMIT],
-    cell_bg: [u32; CELL_LIMIT],
-    cell_attrs: [u16; CELL_LIMIT],
+    /// Cells the full grid requires (`cell_rows * cell_cols`). When this
+    /// exceeds the capacity the caller passed, nothing is written and the
+    /// caller should grow its buffers and call again.
+    cells_needed: u32,
+}
+
+/// Returns the column count a codepoint occupies: 2 for East Asian
+/// Wide/Fullwidth and the common emoji planes, 0 for combining marks, 1
+/// otherwise. Deliberately a compact inline table so `rust-core` keeps its
+/// zero-dependency build.
+fn char_width(ch: char) -> u8 {
+    let c = ch as u32;
+    if is_combining(c) {
+        return WIDTH_CONT;
+    }
+    let wide = matches!(c,
+        0x1100..=0x115F   // Hangul Jamo initial consonants
+        | 0x2E80..=0x303E // CJK radicals, Kangxi, CJK symbols
+        | 0x3041..=0x33FF // Hiragana, Katakana, Bopomofo, CJK compatibility
+        | 0x3400..=0x4DBF // CJK unified ideographs extension A
+        | 0x4E00..=0x9FFF // CJK unified ideographs
+        | 0xA000..=0xA4CF // Yi syllables
+        | 0xAC00..=0xD7A3 // Hangul syllables
+        | 0xF900..=0xFAFF // CJK compatibility ideographs
+        | 0xFE10..=0xFE19 // vertical forms
+        | 0xFE30..=0xFE6F // CJK compatibility forms
+        | 0xFF00..=0xFF60 // fullwidth forms
+        | 0xFFE0..=0xFFE6 // fullwidth signs
+        | 0x1F300..=0x1F64F // emoji, pictographs, emoticons
+        | 0x1F900..=0x1F9FF // supplemental symbols and pictographs
+        | 0x20000..=0x2FFFD // CJK extension B and beyond
+        | 0x30000..=0x3FFFD
+    );
+    if wide {
+        WIDTH_WIDE
+    } else {
+        WIDTH_NARROW
+    }
+}
+
+/// Combining marks attach to the preceding character and occupy no column.
+fn is_combining(c: u32) -> bool {
+    matches!(c,
+        0x0300..=0x036F   // combining diacritical marks
+        | 0x1AB0..=0x1AFF // combining diacritical marks extended
+        | 0x1DC0..=0x1DFF // combining diacritical marks supplement
+        | 0x20D0..=0x20FF // combining marks for symbols
+        | 0xFE00..=0xFE0F // variation selectors
+        | 0xFE20..=0xFE2F // combining half marks
+        | 0x200B..=0x200F // zero-width space/joiners and marks
+    )
 }
 
 fn trim_from_start_to_boundary(text: &mut String, max_len: usize) {
@@ -158,8 +215,55 @@ fn command_line_from_args(args: &[String]) -> String {
         .join(" ")
 }
 
-fn append_output(shared: &Arc<Mutex<String>>, chunk: &[u8]) {
-    let text = String::from_utf8_lossy(chunk);
+/// Decodes `chunk` as UTF-8, invoking `emit` for each character. Bytes forming
+/// an incomplete trailing sequence are returned so the caller can prepend them
+/// to the next chunk; without this, a multi-byte character split across a read
+/// boundary is destroyed. Genuinely invalid bytes become U+FFFD.
+fn decode_utf8_stream<F: FnMut(char)>(carry: &mut Vec<u8>, chunk: &[u8], mut emit: F) {
+    let mut combined: Vec<u8>;
+    let mut rest: &[u8] = if carry.is_empty() {
+        chunk
+    } else {
+        combined = std::mem::take(carry);
+        combined.extend_from_slice(chunk);
+        &combined
+    };
+
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(text) => {
+                text.chars().for_each(&mut emit);
+                return;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    // Safe: `from_utf8` reported this prefix as valid.
+                    let text = unsafe { std::str::from_utf8_unchecked(&rest[..valid_up_to]) };
+                    text.chars().for_each(&mut emit);
+                }
+                match err.error_len() {
+                    // Incomplete tail (at most 3 bytes) - carry to next chunk.
+                    None => {
+                        carry.extend_from_slice(&rest[valid_up_to..]);
+                        return;
+                    }
+                    Some(bad) => {
+                        emit('\u{FFFD}');
+                        rest = &rest[valid_up_to + bad..];
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn append_output(shared: &Arc<Mutex<String>>, carry: &mut Vec<u8>, chunk: &[u8]) {
+    let mut text = String::with_capacity(chunk.len());
+    decode_utf8_stream(carry, chunk, |ch| text.push(ch));
+    if text.is_empty() {
+        return;
+    }
     if let Ok(mut output) = shared.lock() {
         output.push_str(&text);
         trim_from_start_to_boundary(&mut output, OUTPUT_LIMIT);
@@ -193,6 +297,9 @@ impl Style {
 struct Cell {
     ch: char,
     style: Style,
+    /// `WIDTH_NARROW`, `WIDTH_WIDE` for the leading half of a double-width
+    /// character, or `WIDTH_CONT` for the column it occupies.
+    width: u8,
 }
 
 impl Cell {
@@ -200,6 +307,16 @@ impl Cell {
         Self {
             ch: ' ',
             style: Style::default(),
+            width: WIDTH_NARROW,
+        }
+    }
+
+    /// The trailing column of a double-width character. Carries no glyph.
+    fn continuation(style: Style) -> Self {
+        Self {
+            ch: ' ',
+            style,
+            width: WIDTH_CONT,
         }
     }
 }
@@ -231,6 +348,31 @@ fn ansi_256_color(code: usize) -> u32 {
     }
     let gray = 8 + ((code - 232).min(23) * 10) as u32;
     (gray << 16) | (gray << 8) | gray
+}
+
+/// A flattened grid ready for transport. Parallel arrays, one entry per cell.
+struct GridSnapshot {
+    rows: u16,
+    cols: u16,
+    chars: Vec<u32>,
+    fg: Vec<u32>,
+    bg: Vec<u32>,
+    attrs: Vec<u16>,
+    widths: Vec<u8>,
+}
+
+impl GridSnapshot {
+    fn empty(rows: u16, cols: u16) -> Self {
+        Self {
+            rows,
+            cols,
+            chars: Vec::new(),
+            fg: Vec::new(),
+            bg: Vec::new(),
+            attrs: Vec::new(),
+            widths: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -289,29 +431,63 @@ impl TerminalState {
         self.saved_cursor.col = self.saved_cursor.col.min(self.cols.saturating_sub(1));
     }
 
-    fn snapshot_cells(&self) -> (u16, u16, Vec<u8>, Vec<u32>, Vec<u32>, Vec<u16>) {
-        let mut flat = Vec::with_capacity(self.rows.saturating_mul(self.cols));
-        let mut fg = Vec::with_capacity(self.rows.saturating_mul(self.cols));
-        let mut bg = Vec::with_capacity(self.rows.saturating_mul(self.cols));
-        let mut attrs = Vec::with_capacity(self.rows.saturating_mul(self.cols));
+    /// Flattens the grid into parallel per-cell arrays. Characters are full
+    /// Unicode codepoints and the grid is never truncated; the FFI layer is
+    /// responsible for fitting the result into the caller's buffers.
+    fn snapshot_cells(&self) -> GridSnapshot {
+        let total = self.rows.saturating_mul(self.cols);
+        let mut chars = Vec::with_capacity(total);
+        let mut fg = Vec::with_capacity(total);
+        let mut bg = Vec::with_capacity(total);
+        let mut attrs = Vec::with_capacity(total);
+        let mut widths = Vec::with_capacity(total);
         for row in &self.grid {
             for cell in row {
-                flat.push(if cell.ch.is_ascii() { cell.ch as u8 } else { b'?' });
+                chars.push(cell.ch as u32);
                 fg.push(cell.style.fg);
                 bg.push(cell.style.bg);
                 attrs.push(cell.style.attrs);
+                widths.push(cell.width);
             }
         }
-        if flat.len() > CELL_LIMIT {
-            flat.truncate(CELL_LIMIT);
-            fg.truncate(CELL_LIMIT);
-            bg.truncate(CELL_LIMIT);
-            attrs.truncate(CELL_LIMIT);
+        GridSnapshot {
+            rows: self.rows as u16,
+            cols: self.cols as u16,
+            chars,
+            fg,
+            bg,
+            attrs,
+            widths,
         }
-        (self.rows as u16, self.cols as u16, flat, fg, bg, attrs)
+    }
+
+    /// Blanks the other half of a double-width pair when a write lands on
+    /// either of its columns, so an overwrite never leaves an orphaned
+    /// leading or continuation cell behind.
+    fn clear_wide_conflict(&mut self, row: usize, col: usize) {
+        if self.grid[row][col].width == WIDTH_CONT
+            && col > 0
+            && self.grid[row][col - 1].width == WIDTH_WIDE
+        {
+            self.grid[row][col - 1] = Cell::blank();
+        }
+        if self.grid[row][col].width == WIDTH_WIDE
+            && col + 1 < self.cols
+            && self.grid[row][col + 1].width == WIDTH_CONT
+        {
+            self.grid[row][col + 1] = Cell::blank();
+        }
     }
 
     fn put_char(&mut self, ch: char) {
+        let width = char_width(ch);
+        if width == WIDTH_CONT {
+            // Combining marks attach to the preceding glyph and consume no
+            // column. The single-codepoint-per-cell transport cannot carry
+            // them, so they are dropped rather than shifting the row.
+            return;
+        }
+
         if self.pending_wrap {
             self.pending_wrap = false;
             self.cursor.col = 0;
@@ -320,9 +496,39 @@ impl TerminalState {
         if self.cursor.row >= self.rows || self.cursor.col >= self.cols {
             return;
         }
-        self.grid[self.cursor.row][self.cursor.col] = Cell {
+
+        if width == WIDTH_WIDE {
+            // A double-width character never straddles the right margin; it
+            // wraps to the next line whole.
+            if self.cursor.col + 1 >= self.cols {
+                if self.cols < 2 {
+                    return;
+                }
+                self.cursor.col = 0;
+                self.linefeed();
+                if self.cursor.row >= self.rows {
+                    return;
+                }
+            }
+            let (row, col) = (self.cursor.row, self.cursor.col);
+            self.clear_wide_conflict(row, col);
+            self.clear_wide_conflict(row, col + 1);
+            self.grid[row][col] = Cell {
+                ch,
+                style: self.style,
+                width: WIDTH_WIDE,
+            };
+            self.grid[row][col + 1] = Cell::continuation(self.style);
+            self.advance_cursor_by(2);
+            return;
+        }
+
+        let (row, col) = (self.cursor.row, self.cursor.col);
+        self.clear_wide_conflict(row, col);
+        self.grid[row][col] = Cell {
             ch,
             style: self.style,
+            width: WIDTH_NARROW,
         };
         self.advance_cursor();
     }
@@ -332,6 +538,17 @@ impl TerminalState {
             self.pending_wrap = true;
         } else {
             self.cursor.col += 1;
+        }
+    }
+
+    /// Advances past a glyph `n` columns wide, leaving the cursor on the last
+    /// column it occupied when that reaches the right margin.
+    fn advance_cursor_by(&mut self, n: usize) {
+        if self.cursor.col + n >= self.cols {
+            self.cursor.col = self.cols.saturating_sub(1);
+            self.pending_wrap = true;
+        } else {
+            self.cursor.col += n;
         }
     }
 
@@ -592,17 +809,24 @@ enum ParseState {
 
 struct VtParser {
     state: ParseState,
+    /// Bytes of an incomplete UTF-8 sequence held over from the previous
+    /// `feed` call, so characters split across read boundaries survive.
+    carry: Vec<u8>,
 }
 impl VtParser {
     fn new() -> Self {
         Self {
             state: ParseState::Ground,
+            carry: Vec::new(),
         }
     }
 
     fn feed(&mut self, term: &mut TerminalState, bytes: &[u8]) {
-        let text = String::from_utf8_lossy(bytes);
-        for ch in text.chars() {
+        // Decode into a buffer first so `self` is free to borrow mutably while
+        // feeding characters through the state machine.
+        let mut decoded = Vec::with_capacity(bytes.len());
+        decode_utf8_stream(&mut self.carry, bytes, |ch| decoded.push(ch));
+        for ch in decoded {
             self.feed_char(term, ch);
         }
     }
@@ -748,7 +972,7 @@ impl VtParser {
 
 #[cfg(windows)]
 mod platform {
-    use super::{append_output, clear_bootstrap_error, command_line_from_args, parse_command_args, set_bootstrap_error, tail_at_boundary, Arc, GortSessionHandle, GortSnapshot, Mutex, PREVIEW_LIMIT, TerminalState, VtParser, COLOR_DEFAULT};
+    use super::{append_output, clear_bootstrap_error, command_line_from_args, parse_command_args, set_bootstrap_error, tail_at_boundary, Arc, GortSessionHandle, GortSnapshotMeta, GridSnapshot, Mutex, PREVIEW_LIMIT, TerminalState, VtParser};
     use std::ffi::{c_void, OsStr};
     use std::mem::{size_of, zeroed};
     use std::os::windows::ffi::OsStrExt;
@@ -766,9 +990,16 @@ mod platform {
     const S_OK: HResult = 0;
     const STILL_ACTIVE: Dword = 259;
     const EXTENDED_STARTUPINFO_PRESENT: Dword = 0x0008_0000;
-    const CREATE_UNICODE_ENVIRONMENT: Dword = 0x0000_0400;
     const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
     const WAIT_TIMEOUT: Dword = 258;
+    const HANDLE_FLAG_INHERIT: Dword = 0x0000_0001;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: Dword,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: Bool,
+    }
 
     #[repr(C)]
     struct Coord {
@@ -815,15 +1046,31 @@ mod platform {
     struct ConptySession {
         pseudo_console: HpcOn,
         process_handle: Handle,
+        input_read: Handle,
         input_write: Handle,
+        output_write: Handle,
         output: Arc<Mutex<String>>,
         terminal: Arc<Mutex<TerminalState>>,
+    }
+
+    struct PipeSession {
+        process_handle: Handle,
+        input_read: Handle,
+        input_write: Handle,
+        output_write: Handle,
+        output: Arc<Mutex<String>>,
+        terminal: Arc<Mutex<TerminalState>>,
+    }
+
+    enum Backend {
+        Conpty(ConptySession),
+        Pipe(PipeSession),
     }
 
     struct SessionState {
         rows: u16,
         cols: u16,
-        backend: ConptySession,
+        backend: Backend,
     }
 
     #[link(name = "kernel32")]
@@ -832,6 +1079,7 @@ mod platform {
         fn ReadFile(handle: Handle, buffer: *mut c_void, bytes_to_read: Dword, bytes_read: *mut Dword, overlapped: *mut c_void) -> Bool;
         fn WriteFile(handle: Handle, buffer: *const c_void, bytes_to_write: Dword, bytes_written: *mut Dword, overlapped: *mut c_void) -> Bool;
         fn CloseHandle(handle: Handle) -> Bool;
+        fn SetHandleInformation(handle: Handle, mask: Dword, flags: Dword) -> Bool;
         fn GetLastError() -> Dword;
         fn GetExitCodeProcess(process: Handle, exit_code: *mut Dword) -> Bool;
         fn TerminateProcess(process: Handle, exit_code: u32) -> Bool;
@@ -884,38 +1132,12 @@ mod platform {
         OsStr::new(text).encode_wide().chain(Some(0)).collect()
     }
 
-    fn sanitize_child_path(path: &str) -> String {
-        let toolchain = std::path::Path::new("C:\\kerminal\\tools\\llvm-mingw\\bin");
-        let filtered = std::env::split_paths(OsStr::new(path))
-            .filter(|entry| entry != toolchain)
-            .collect::<Vec<_>>();
-        std::env::join_paths(filtered)
-            .unwrap_or_else(|_| OsStr::new(path).to_os_string())
-            .to_string_lossy()
-            .into_owned()
-    }
-
-    fn build_child_environment() -> Vec<u16> {
-        let mut vars = std::env::vars().collect::<Vec<_>>();
-        vars.retain(|(key, _)| {
-            !matches!(
-                key.as_str(),
-                "CC" | "CXX" | "CGO_ENABLED" | "GOCACHE" | "AR" | "LD" | "LIBRARY_PATH" | "CPATH" | "C_INCLUDE_PATH" | "CPLUS_INCLUDE_PATH"
-            )
-        });
-        for (key, value) in &mut vars {
-            if key.eq_ignore_ascii_case("PATH") {
-                *value = sanitize_child_path(value);
-            }
+    fn application_name_for(program: &str) -> Vec<u16> {
+        if program.contains('\\') || program.contains('/') || program.contains(':') {
+            wide_null(program)
+        } else {
+            Vec::new()
         }
-        vars.sort_by(|a, b| a.0.cmp(&b.0));
-
-        let mut block = Vec::new();
-        for (key, value) in vars {
-            block.extend(wide_null(&format!("{}={}", key, value)));
-        }
-        block.push(0);
-        block
     }
 
     fn close_handle(handle: Handle) {
@@ -934,6 +1156,9 @@ mod platform {
         let output_read = output_read as usize;
         thread::spawn(move || {
             let mut parser = VtParser::new();
+            // Separate carry from the parser's: the preview string and the
+            // grid decode the same bytes independently.
+            let mut output_carry: Vec<u8> = Vec::new();
             let mut buf = [0_u8; 1024];
             loop {
                 let mut bytes_read = 0_u32;
@@ -950,7 +1175,7 @@ mod platform {
                     break;
                 }
                 let chunk = &buf[..bytes_read as usize];
-                append_output(&shared, chunk);
+                append_output(&shared, &mut output_carry, chunk);
                 if let Ok(mut term) = terminal.lock() {
                     parser.feed(&mut term, chunk);
                 }
@@ -960,6 +1185,18 @@ mod platform {
     }
 
     fn conpty_status(session: &ConptySession) -> (bool, i32) {
+        let mut exit = STILL_ACTIVE;
+        let ok = unsafe { GetExitCodeProcess(session.process_handle, &mut exit) };
+        if ok == 0 {
+            (false, -2)
+        } else if exit == STILL_ACTIVE {
+            (true, -1)
+        } else {
+            (false, exit as i32)
+        }
+    }
+
+    fn pipe_status(session: &PipeSession) -> (bool, i32) {
         let mut exit = STILL_ACTIVE;
         let ok = unsafe { GetExitCodeProcess(session.process_handle, &mut exit) };
         if ok == 0 {
@@ -989,17 +1226,38 @@ mod platform {
         candidates
     }
 
+    fn normalize_launch_args(args: &[String]) -> Vec<String> {
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let default_shell = format!("{}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", system_root);
+        let default_cmd = std::env::var("COMSPEC")
+            .unwrap_or_else(|_| "C:\\Windows\\System32\\cmd.exe".to_string());
+        let mut launch_args = args.to_vec();
+        if let Some(program) = launch_args.first_mut() {
+            if program.eq_ignore_ascii_case("cmd") || program.eq_ignore_ascii_case("cmd.exe") {
+                *program = default_cmd;
+            } else if program.eq_ignore_ascii_case("powershell") || program.eq_ignore_ascii_case("powershell.exe") {
+                *program = default_shell;
+            }
+        }
+        launch_args
+    }
+
     fn create_conpty_session(command: Option<&[String]>, rows: u16, cols: u16) -> Option<ConptySession> {
         let mut input_read = null_mut();
         let mut input_write = null_mut();
         let mut output_read = null_mut();
         let mut output_write = null_mut();
+        let security_attributes = SecurityAttributes {
+            n_length: size_of::<SecurityAttributes>() as Dword,
+            lp_security_descriptor: null_mut(),
+            b_inherit_handle: 1,
+        };
 
-        if unsafe { CreatePipe(&mut input_read, &mut input_write, null(), 0) } == 0 {
+        if unsafe { CreatePipe(&mut input_read, &mut input_write, (&security_attributes as *const SecurityAttributes).cast::<c_void>(), 0) } == 0 {
             set_bootstrap_error("CreatePipe(stdin)", os_error());
             return None;
         }
-        if unsafe { CreatePipe(&mut output_read, &mut output_write, null(), 0) } == 0 {
+        if unsafe { CreatePipe(&mut output_read, &mut output_write, (&security_attributes as *const SecurityAttributes).cast::<c_void>(), 0) } == 0 {
             set_bootstrap_error("CreatePipe(stdout)", os_error());
             close_handle(input_read);
             close_handle(input_write);
@@ -1021,9 +1279,6 @@ mod platform {
             return None;
         }
 
-        close_handle(input_read);
-        close_handle(output_write);
-
         let mut attr_list_size = 0_usize;
         unsafe {
             let _ = InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut attr_list_size);
@@ -1033,8 +1288,10 @@ mod platform {
         if unsafe { InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_list_size) } == 0 {
             set_bootstrap_error("InitializeProcThreadAttributeList", os_error());
             unsafe { ClosePseudoConsole(pseudo_console) };
+            close_handle(input_read);
             close_handle(input_write);
             close_handle(output_read);
+            close_handle(output_write);
             return None;
         }
 
@@ -1053,8 +1310,10 @@ mod platform {
             set_bootstrap_error("UpdateProcThreadAttribute", os_error());
             unsafe { DeleteProcThreadAttributeList(attr_list) };
             unsafe { ClosePseudoConsole(pseudo_console) };
+            close_handle(input_read);
             close_handle(input_write);
             close_handle(output_read);
+            close_handle(output_write);
             return None;
         }
 
@@ -1063,34 +1322,31 @@ mod platform {
         startup.lp_attribute_list = attr_list;
 
         let mut process_info: ProcessInformation = unsafe { zeroed() };
-        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-        let default_shell = format!("{}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", system_root);
-        let default_cmd = std::env::var("COMSPEC")
-            .unwrap_or_else(|_| "C:\\Windows\\System32\\cmd.exe".to_string());
-        let mut launch_args = match command {
+        let launch_args = match command {
             Some(args) => args.to_vec(),
-            None => vec![default_shell.clone(), "-NoLogo".to_string()],
-        };
-        if let Some(program) = launch_args.first_mut() {
-            if program.eq_ignore_ascii_case("cmd") || program.eq_ignore_ascii_case("cmd.exe") {
-                *program = default_cmd.clone();
-            } else if program.eq_ignore_ascii_case("powershell") || program.eq_ignore_ascii_case("powershell.exe") {
-                *program = default_shell.clone();
+            None => {
+                let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+                vec![format!("{}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", system_root), "-NoLogo".to_string()]
             }
-        }
-        let application_name = wide_null(&launch_args[0]);
+        };
+        let launch_args = normalize_launch_args(&launch_args);
+        let application_name = application_name_for(&launch_args[0]);
+        let application_name_ptr = if application_name.is_empty() {
+            null()
+        } else {
+            application_name.as_ptr()
+        };
         let command_line = command_line_from_args(&launch_args);
         let mut command_line = wide_null(&command_line);
-        let mut environment = build_child_environment();
         let created = unsafe {
             CreateProcessW(
-                application_name.as_ptr(),
+                application_name_ptr,
                 command_line.as_mut_ptr(),
                 null(),
                 null(),
                 0,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-                environment.as_mut_ptr().cast::<c_void>(),
+                EXTENDED_STARTUPINFO_PRESENT,
+                null(),
                 null(),
                 &startup.startup_info,
                 &mut process_info,
@@ -1105,8 +1361,10 @@ mod platform {
         if created == 0 {
             set_bootstrap_error("CreateProcessW", create_process_error);
             unsafe { ClosePseudoConsole(pseudo_console) };
+            close_handle(input_read);
             close_handle(input_write);
             close_handle(output_read);
+            close_handle(output_write);
             return None;
         }
 
@@ -1119,12 +1377,170 @@ mod platform {
         let session = ConptySession {
             pseudo_console,
             process_handle: process_info.h_process,
+            input_read,
             input_write,
+            output_write,
             output,
             terminal,
         };
 
         Some(session)
+    }
+
+    fn close_conpty_session(session: ConptySession) {
+        unsafe {
+            let exit_cmd = b"exit\r\n";
+            let mut written = 0_u32;
+            let _ = WriteFile(
+                session.input_write,
+                exit_cmd.as_ptr() as *const c_void,
+                exit_cmd.len() as u32,
+                &mut written,
+                null_mut(),
+            );
+            let wait = WaitForSingleObject(session.process_handle, 1000);
+            if wait == WAIT_TIMEOUT {
+                let _ = TerminateProcess(session.process_handle, 1);
+                let _ = WaitForSingleObject(session.process_handle, 1000);
+            }
+            close_handle(session.input_write);
+            close_handle(session.input_read);
+            close_handle(session.output_write);
+            close_handle(session.process_handle);
+            ClosePseudoConsole(session.pseudo_console);
+        }
+    }
+
+    fn close_pipe_session(session: PipeSession) {
+        unsafe {
+            let exit_cmd = b"exit\r\n";
+            let mut written = 0_u32;
+            let _ = WriteFile(
+                session.input_write,
+                exit_cmd.as_ptr() as *const c_void,
+                exit_cmd.len() as u32,
+                &mut written,
+                null_mut(),
+            );
+            let wait = WaitForSingleObject(session.process_handle, 1000);
+            if wait == WAIT_TIMEOUT {
+                let _ = TerminateProcess(session.process_handle, 1);
+                let _ = WaitForSingleObject(session.process_handle, 1000);
+            }
+            close_handle(session.input_write);
+            close_handle(session.input_read);
+            close_handle(session.output_write);
+            close_handle(session.process_handle);
+        }
+    }
+
+    fn conpty_failed_immediately(session: &ConptySession) -> bool {
+        thread::sleep(Duration::from_millis(80));
+        let (running, exit_code) = conpty_status(session);
+        if running || exit_code == 0 {
+            return false;
+        }
+        match session.output.lock() {
+            Ok(output) => output.trim().is_empty(),
+            Err(_) => false,
+        }
+    }
+
+    fn create_pipe_session(command: &[String], rows: u16, cols: u16) -> Option<PipeSession> {
+        let mut input_read = null_mut();
+        let mut input_write = null_mut();
+        let mut output_read = null_mut();
+        let mut output_write = null_mut();
+        let security_attributes = SecurityAttributes {
+            n_length: size_of::<SecurityAttributes>() as Dword,
+            lp_security_descriptor: null_mut(),
+            b_inherit_handle: 1,
+        };
+
+        if unsafe { CreatePipe(&mut input_read, &mut input_write, (&security_attributes as *const SecurityAttributes).cast::<c_void>(), 0) } == 0 {
+            set_bootstrap_error("CreatePipe(pipe stdin)", os_error());
+            return None;
+        }
+        if unsafe { CreatePipe(&mut output_read, &mut output_write, (&security_attributes as *const SecurityAttributes).cast::<c_void>(), 0) } == 0 {
+            set_bootstrap_error("CreatePipe(pipe stdout)", os_error());
+            close_handle(input_read);
+            close_handle(input_write);
+            return None;
+        }
+        if unsafe { SetHandleInformation(input_write, HANDLE_FLAG_INHERIT, 0) } == 0 {
+            set_bootstrap_error("SetHandleInformation(pipe stdin)", os_error());
+            close_handle(input_read);
+            close_handle(input_write);
+            close_handle(output_read);
+            close_handle(output_write);
+            return None;
+        }
+        if unsafe { SetHandleInformation(output_read, HANDLE_FLAG_INHERIT, 0) } == 0 {
+            set_bootstrap_error("SetHandleInformation(pipe stdout)", os_error());
+            close_handle(input_read);
+            close_handle(input_write);
+            close_handle(output_read);
+            close_handle(output_write);
+            return None;
+        }
+
+        let mut startup: StartupInfoW = unsafe { zeroed() };
+        startup.cb = size_of::<StartupInfoW>() as u32;
+        startup.dw_flags = 0x0000_0100;
+        startup.h_std_input = input_read;
+        startup.h_std_output = output_write;
+        startup.h_std_error = output_write;
+
+        let mut process_info: ProcessInformation = unsafe { zeroed() };
+        let command = normalize_launch_args(command);
+        let application_name = application_name_for(&command[0]);
+        let application_name_ptr = if application_name.is_empty() {
+            null()
+        } else {
+            application_name.as_ptr()
+        };
+        let command_line = command_line_from_args(&command);
+        let mut command_line = wide_null(&command_line);
+        let created = unsafe {
+            CreateProcessW(
+                application_name_ptr,
+                command_line.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                0,
+                null(),
+                null(),
+                &startup,
+                &mut process_info,
+            )
+        };
+        let create_process_error = if created == 0 { os_error() } else { 0 };
+        if created == 0 {
+            set_bootstrap_error("CreateProcessW(pipe)", create_process_error);
+            close_handle(input_read);
+            close_handle(input_write);
+            close_handle(output_read);
+            close_handle(output_write);
+            return None;
+        }
+
+        close_handle(process_info.h_thread);
+        close_handle(input_read);
+        close_handle(output_write);
+
+        let output = Arc::new(Mutex::new(String::new()));
+        let terminal = Arc::new(Mutex::new(TerminalState::new(rows, cols)));
+        spawn_conpty_reader(output_read, Arc::clone(&output), Arc::clone(&terminal));
+
+        Some(PipeSession {
+            process_handle: process_info.h_process,
+            input_read: null_mut(),
+            input_write,
+            output_write: null_mut(),
+            output,
+            terminal,
+        })
     }
 
     fn create_session(command: Option<Vec<String>>) -> Option<SessionState> {
@@ -1140,10 +1556,26 @@ mod platform {
             }
             for candidate in &candidates {
                 if let Some(backend) = create_conpty_session(Some(candidate.as_slice()), rows, cols) {
+                    if conpty_failed_immediately(&backend) {
+                        close_conpty_session(backend);
+                        if let Some(pipe) = create_pipe_session(candidate.as_slice(), rows, cols) {
+                            clear_bootstrap_error();
+                            return Some(SessionState {
+                                rows,
+                                cols,
+                                backend: Backend::Pipe(pipe),
+                            });
+                        }
+                        continue;
+                    }
                     // A candidate that failed earlier in this loop may have recorded an
                     // error; clear it so a successful session reports no failure detail.
                     clear_bootstrap_error();
-                    return Some(SessionState { rows, cols, backend });
+                    return Some(SessionState {
+                        rows,
+                        cols,
+                        backend: Backend::Conpty(backend),
+                    });
                 }
             }
         }
@@ -1184,13 +1616,19 @@ mod platform {
             x: cols as i16,
             y: rows as i16,
         };
-        if unsafe { ResizePseudoConsole(state.backend.pseudo_console, size) } != S_OK {
-            return -3;
+        if let Backend::Conpty(backend) = &state.backend {
+            if unsafe { ResizePseudoConsole(backend.pseudo_console, size) } != S_OK {
+                return -3;
+            }
         }
 
         state.rows = rows;
         state.cols = cols;
-        if let Ok(mut terminal) = state.backend.terminal.lock() {
+        let terminal = match &state.backend {
+            Backend::Conpty(backend) => &backend.terminal,
+            Backend::Pipe(backend) => &backend.terminal,
+        };
+        if let Ok(mut terminal) = terminal.lock() {
             terminal.resize(rows, cols);
         }
 
@@ -1208,7 +1646,10 @@ mod platform {
         let mut written = 0_u32;
         let ok = unsafe {
             WriteFile(
-                state.backend.input_write,
+                match &state.backend {
+                    Backend::Conpty(backend) => backend.input_write,
+                    Backend::Pipe(backend) => backend.input_write,
+                },
                 data as *const c_void,
                 len as u32,
                 &mut written,
@@ -1222,61 +1663,84 @@ mod platform {
         }
     }
 
-    pub extern "C" fn gort_session_snapshot(handle: *mut GortSessionHandle, snapshot: *mut GortSnapshot) -> i32 {
+    #[allow(clippy::too_many_arguments)]
+    pub extern "C" fn gort_session_snapshot(
+        handle: *mut GortSessionHandle,
+        meta: *mut GortSnapshotMeta,
+        out_chars: *mut u32,
+        out_fg: *mut u32,
+        out_bg: *mut u32,
+        out_attrs: *mut u16,
+        out_widths: *mut u8,
+        cell_cap: usize,
+    ) -> i32 {
         let Some(state) = session_state_mut(handle) else {
             return -1;
         };
-        if snapshot.is_null() {
+        if meta.is_null() {
             return -2;
         }
 
-        let (running, exit_code) = conpty_status(&state.backend);
-        let output_text = match state.backend.output.lock() {
+        let (running, exit_code) = match &state.backend {
+            Backend::Conpty(backend) => conpty_status(backend),
+            Backend::Pipe(backend) => pipe_status(backend),
+        };
+        let output = match &state.backend {
+            Backend::Conpty(backend) => &backend.output,
+            Backend::Pipe(backend) => &backend.output,
+        };
+        let terminal = match &state.backend {
+            Backend::Conpty(backend) => &backend.terminal,
+            Backend::Pipe(backend) => &backend.terminal,
+        };
+        let output_text = match output.lock() {
             Ok(output) => output.clone(),
             Err(_) => String::new(),
         };
         let preview_text = tail_at_boundary(&output_text, PREVIEW_LIMIT).as_bytes().to_vec();
-        let (cursor_row, cursor_col, cursor_visible, cell_rows, cell_cols, cell_bytes, cell_fg, cell_bg, cell_attrs) =
-            match state.backend.terminal.lock() {
-                Ok(terminal) => {
-                    let (rows, cols, cells, fg, bg, attrs) = terminal.snapshot_cells();
-                    (
-                        terminal.cursor.row as u16,
-                        terminal.cursor.col as u16,
-                        terminal.cursor_visible,
-                        rows,
-                        cols,
-                        cells,
-                        fg,
-                        bg,
-                        attrs,
-                    )
-                }
-                Err(_) => (0, 0, true, state.rows, state.cols, Vec::new(), Vec::new(), Vec::new(), Vec::new()),
-            };
+        let (cursor_row, cursor_col, cursor_visible, grid) = match terminal.lock() {
+            Ok(terminal) => (
+                terminal.cursor.row as u16,
+                terminal.cursor.col as u16,
+                terminal.cursor_visible,
+                terminal.snapshot_cells(),
+            ),
+            Err(_) => (0, 0, true, GridSnapshot::empty(state.rows, state.cols)),
+        };
+
+        let needed = grid.chars.len();
+        let buffers_present = !out_chars.is_null()
+            && !out_fg.is_null()
+            && !out_bg.is_null()
+            && !out_attrs.is_null()
+            && !out_widths.is_null();
+        let fits = buffers_present && needed <= cell_cap;
 
         unsafe {
-            (*snapshot).rows = state.rows;
-            (*snapshot).cols = state.cols;
-            (*snapshot).cursor_row = cursor_row;
-            (*snapshot).cursor_col = cursor_col;
-            (*snapshot).cursor_visible = if cursor_visible { 1 } else { 0 };
-            (*snapshot).running = if running { 1 } else { 0 };
-            (*snapshot).exit_code = exit_code;
-            (*snapshot).preview_len = preview_text.len() as u32;
-            (*snapshot).preview.fill(0);
-            (&mut (*snapshot).preview)[..preview_text.len()].copy_from_slice(&preview_text);
-            (*snapshot).cell_rows = cell_rows;
-            (*snapshot).cell_cols = cell_cols;
-            (*snapshot).cells_len = cell_bytes.len() as u32;
-            (*snapshot).cells.fill(0);
-            (*snapshot).cell_fg.fill(COLOR_DEFAULT);
-            (*snapshot).cell_bg.fill(COLOR_DEFAULT);
-            (*snapshot).cell_attrs.fill(0);
-            (&mut (*snapshot).cells)[..cell_bytes.len()].copy_from_slice(&cell_bytes);
-            (&mut (*snapshot).cell_fg)[..cell_fg.len()].copy_from_slice(&cell_fg);
-            (&mut (*snapshot).cell_bg)[..cell_bg.len()].copy_from_slice(&cell_bg);
-            (&mut (*snapshot).cell_attrs)[..cell_attrs.len()].copy_from_slice(&cell_attrs);
+            (*meta).rows = state.rows;
+            (*meta).cols = state.cols;
+            (*meta).cursor_row = cursor_row;
+            (*meta).cursor_col = cursor_col;
+            (*meta).cursor_visible = if cursor_visible { 1 } else { 0 };
+            (*meta).running = if running { 1 } else { 0 };
+            (*meta).exit_code = exit_code;
+            (*meta).preview_len = preview_text.len() as u32;
+            (*meta).preview.fill(0);
+            (&mut (*meta).preview)[..preview_text.len()].copy_from_slice(&preview_text);
+            (*meta).cell_rows = grid.rows;
+            (*meta).cell_cols = grid.cols;
+            (*meta).cells_needed = needed as u32;
+            (*meta).cells_len = if fits { needed as u32 } else { 0 };
+
+            // Short buffers are not an error: the caller reads `cells_needed`,
+            // grows, and calls again.
+            if fits && needed > 0 {
+                std::ptr::copy_nonoverlapping(grid.chars.as_ptr(), out_chars, needed);
+                std::ptr::copy_nonoverlapping(grid.fg.as_ptr(), out_fg, needed);
+                std::ptr::copy_nonoverlapping(grid.bg.as_ptr(), out_bg, needed);
+                std::ptr::copy_nonoverlapping(grid.attrs.as_ptr(), out_attrs, needed);
+                std::ptr::copy_nonoverlapping(grid.widths.as_ptr(), out_widths, needed);
+            }
         }
 
         0
@@ -1293,23 +1757,10 @@ mod platform {
                 return;
             }
             let state = Box::from_raw(boxed_handle.opaque as *mut SessionState);
-            let exit_cmd = b"exit\r\n";
-            let mut written = 0_u32;
-            let _ = WriteFile(
-                state.backend.input_write,
-                exit_cmd.as_ptr() as *const c_void,
-                exit_cmd.len() as u32,
-                &mut written,
-                null_mut(),
-            );
-            let wait = WaitForSingleObject(state.backend.process_handle, 1000);
-            if wait == WAIT_TIMEOUT {
-                let _ = TerminateProcess(state.backend.process_handle, 1);
-                let _ = WaitForSingleObject(state.backend.process_handle, 1000);
+            match state.backend {
+                Backend::Conpty(backend) => close_conpty_session(backend),
+                Backend::Pipe(backend) => close_pipe_session(backend),
             }
-            close_handle(state.backend.input_write);
-            close_handle(state.backend.process_handle);
-            ClosePseudoConsole(state.backend.pseudo_console);
         }
     }
 }
@@ -1335,7 +1786,17 @@ mod platform {
         -1
     }
 
-    pub extern "C" fn gort_session_snapshot(_handle: *mut GortSessionHandle, _snapshot: *mut GortSnapshot) -> i32 {
+    #[allow(clippy::too_many_arguments)]
+    pub extern "C" fn gort_session_snapshot(
+        _handle: *mut GortSessionHandle,
+        _meta: *mut GortSnapshotMeta,
+        _out_chars: *mut u32,
+        _out_fg: *mut u32,
+        _out_bg: *mut u32,
+        _out_attrs: *mut u16,
+        _out_widths: *mut u8,
+        _cell_cap: usize,
+    ) -> i32 {
         -1
     }
 
@@ -1344,7 +1805,9 @@ mod platform {
 
 #[no_mangle]
 pub extern "C" fn gort_core_version() -> u32 {
-    3
+    // 4: snapshot carries full Unicode codepoints and cell widths through
+    // caller-provided buffers instead of a fixed 4096-byte cell array.
+    4
 }
 
 /// Copies the last session-bootstrap failure message (UTF-8, not NUL-terminated)
@@ -1385,8 +1848,20 @@ pub extern "C" fn gort_session_write_input(handle: *mut GortSessionHandle, data:
 }
 
 #[no_mangle]
-pub extern "C" fn gort_session_snapshot(handle: *mut GortSessionHandle, snapshot: *mut GortSnapshot) -> i32 {
-    platform::gort_session_snapshot(handle, snapshot)
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn gort_session_snapshot(
+    handle: *mut GortSessionHandle,
+    meta: *mut GortSnapshotMeta,
+    out_chars: *mut u32,
+    out_fg: *mut u32,
+    out_bg: *mut u32,
+    out_attrs: *mut u16,
+    out_widths: *mut u8,
+    cell_cap: usize,
+) -> i32 {
+    platform::gort_session_snapshot(
+        handle, meta, out_chars, out_fg, out_bg, out_attrs, out_widths, cell_cap,
+    )
 }
 
 #[no_mangle]
@@ -1458,6 +1933,117 @@ mod tests {
         // Clearing resets the message to empty.
         super::clear_bootstrap_error();
         assert_eq!(super::gort_last_error_message(buf.as_mut_ptr(), buf.len()), 0);
+    }
+
+    #[test]
+    fn non_ascii_survives_the_snapshot_intact() {
+        let mut term = TerminalState::new(2, 12);
+        let mut parser = VtParser::new();
+        // Box-drawing, accented Latin, and a currency sign: all previously
+        // collapsed to '?' by the byte-wide transport.
+        parser.feed(&mut term, "└─é£".as_bytes());
+
+        let grid = term.snapshot_cells();
+        assert_eq!(char::from_u32(grid.chars[0]), Some('└'));
+        assert_eq!(char::from_u32(grid.chars[1]), Some('─'));
+        assert_eq!(char::from_u32(grid.chars[2]), Some('é'));
+        assert_eq!(char::from_u32(grid.chars[3]), Some('£'));
+    }
+
+    #[test]
+    fn wide_character_occupies_two_columns() {
+        let mut term = TerminalState::new(2, 10);
+        let mut parser = VtParser::new();
+        parser.feed(&mut term, "漢a".as_bytes());
+
+        assert_eq!(term.grid[0][0].ch, '漢');
+        assert_eq!(term.grid[0][0].width, super::WIDTH_WIDE);
+        assert_eq!(term.grid[0][1].width, super::WIDTH_CONT);
+        // The narrow character lands after the wide pair, not inside it.
+        assert_eq!(term.grid[0][2].ch, 'a');
+        assert_eq!(term.grid[0][2].width, super::WIDTH_NARROW);
+    }
+
+    #[test]
+    fn wide_character_wraps_whole_instead_of_splitting() {
+        // Five columns: four narrow characters leave exactly one free column,
+        // which cannot hold a double-width glyph.
+        let mut term = TerminalState::new(3, 5);
+        let mut parser = VtParser::new();
+        parser.feed(&mut term, "abcd漢".as_bytes());
+
+        // Column 4 stays blank rather than holding half a character.
+        assert_eq!(term.grid[0][4].ch, ' ');
+        assert_eq!(term.grid[1][0].ch, '漢');
+        assert_eq!(term.grid[1][0].width, super::WIDTH_WIDE);
+        assert_eq!(term.grid[1][1].width, super::WIDTH_CONT);
+    }
+
+    #[test]
+    fn overwriting_half_a_wide_pair_clears_its_orphan() {
+        let mut term = TerminalState::new(2, 6);
+        let mut parser = VtParser::new();
+        parser.feed(&mut term, "漢".as_bytes());
+        // Return to column 0 and overwrite the leading half with a narrow char.
+        parser.feed(&mut term, b"\ry");
+
+        assert_eq!(term.grid[0][0].ch, 'y');
+        assert_eq!(term.grid[0][0].width, super::WIDTH_NARROW);
+        // The orphaned continuation cell is blanked, not left dangling.
+        assert_eq!(term.grid[0][1].width, super::WIDTH_NARROW);
+        assert_eq!(term.grid[0][1].ch, ' ');
+    }
+
+    #[test]
+    fn multibyte_character_split_across_feeds_decodes_intact() {
+        let mut term = TerminalState::new(2, 8);
+        let mut parser = VtParser::new();
+        let bytes = "漢".as_bytes();
+        assert_eq!(bytes.len(), 3);
+
+        // Split mid-sequence, exactly as a 1024-byte read boundary would.
+        parser.feed(&mut term, &bytes[..1]);
+        parser.feed(&mut term, &bytes[1..]);
+
+        assert_eq!(term.grid[0][0].ch, '漢');
+    }
+
+    #[test]
+    fn invalid_bytes_become_replacement_without_desyncing() {
+        let mut term = TerminalState::new(2, 8);
+        let mut parser = VtParser::new();
+        parser.feed(&mut term, b"a\xffb");
+
+        assert_eq!(term.grid[0][0].ch, 'a');
+        assert_eq!(term.grid[0][1].ch, '\u{FFFD}');
+        // Decoding resumes after the bad byte rather than dropping the rest.
+        assert_eq!(term.grid[0][2].ch, 'b');
+    }
+
+    #[test]
+    fn grid_larger_than_the_old_cell_cap_is_not_truncated() {
+        // 120x40 = 4800 cells, past the removed 4096 ceiling.
+        let mut term = TerminalState::new(40, 120);
+        let mut parser = VtParser::new();
+        parser.feed(&mut term, b"\x1b[40;120Hz");
+
+        let grid = term.snapshot_cells();
+        assert_eq!(grid.chars.len(), 4800);
+        assert_eq!(grid.widths.len(), 4800);
+        // The character on the final row survives the round trip.
+        assert_eq!(char::from_u32(grid.chars[4799]), Some('z'));
+    }
+
+    #[test]
+    fn combining_marks_do_not_consume_a_column() {
+        let mut term = TerminalState::new(2, 8);
+        let mut parser = VtParser::new();
+        // 'e' followed by a combining acute accent.
+        parser.feed(&mut term, "e\u{0301}x".as_bytes());
+
+        assert_eq!(term.grid[0][0].ch, 'e');
+        // The mark is dropped rather than shifting the row right.
+        assert_eq!(term.grid[0][1].ch, 'x');
     }
 }
 

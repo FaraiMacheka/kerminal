@@ -43,17 +43,24 @@ func ANSI(snapshot termcore.Snapshot) (Frame, error) {
 	}
 
 	lines := make([]string, 0, height)
+	var line strings.Builder
 	for row := 0; row < height; row++ {
 		start := row * width
-		lineRunes := make([]rune, width)
+		line.Reset()
 		for col := 0; col < width; col++ {
-			ch := cells[start+col].Char
+			cell := cells[start+col]
+			// The trailing column of a wide glyph carries no character of its
+			// own; the leading cell already contributed it.
+			if cell.Continuation {
+				continue
+			}
+			ch := cell.Char
 			if ch == 0 {
 				ch = ' '
 			}
-			lineRunes[col] = ch
+			line.WriteRune(ch)
 		}
-		lines = append(lines, strings.TrimRight(string(lineRunes), " "))
+		lines = append(lines, strings.TrimRight(line.String(), " "))
 	}
 
 	var ansi strings.Builder
@@ -63,6 +70,13 @@ func ANSI(snapshot termcore.Snapshot) (Frame, error) {
 		start := row * width
 		for col := 0; col < width; col++ {
 			cell := cells[start+col]
+			// Skip the trailing column of a wide glyph: the host console
+			// already advanced two columns when it drew the leading cell, so
+			// emitting anything here would duplicate the character and shift
+			// the rest of the row.
+			if cell.Continuation {
+				continue
+			}
 			if cell.Char == 0 {
 				cell.Char = ' '
 			}

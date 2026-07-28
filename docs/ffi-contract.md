@@ -12,7 +12,7 @@ The first Rust-to-Go boundary should stay intentionally small.
 
 ## Current Surface
 
-Core ABI version: `3`.
+Core ABI version: `4`.
 
 - `gort_core_version`
 - `gort_session_new`
@@ -36,20 +36,47 @@ detail is persisted into `build\debug\runtime-check.json` under `verification`.
 
 ## Snapshot Shape
 
-The current snapshot includes:
+`gort_session_snapshot` splits into fixed-size metadata plus caller-provided
+cell buffers:
 
-- dimensions
-- cursor state
-- running state and exit code
-- a bounded preview of recent shell output
-- a fixed-size terminal cell buffer with exported foreground color, background color, and attribute bits
+```c
+int32_t gort_session_snapshot(GortSessionHandle* handle,
+                              GortSnapshotMeta* meta,
+                              uint32_t* out_chars,
+                              uint32_t* out_fg,
+                              uint32_t* out_bg,
+                              uint16_t* out_attrs,
+                              uint8_t* out_widths,
+                              uintptr_t cell_cap);
+```
+
+`GortSnapshotMeta` carries dimensions, cursor state, running state and exit
+code, and a bounded (512-byte) preview of recent shell output.
+
+The cell grid travels through the five parallel arrays, each of which must have
+room for `cell_cap` entries. It has **no size ceiling**: the caller sizes the
+buffers.
+
+- `out_chars` holds full Unicode codepoints, one per cell.
+- `out_widths` reports column occupancy: `GORT_WIDTH_NARROW` (1),
+  `GORT_WIDTH_WIDE` (2) for the leading column of a double-width character, and
+  `GORT_WIDTH_CONT` (0) for the column it occupies. **Consumers must skip
+  continuation cells** or the character renders twice and shifts the row.
+
+A short buffer is not an error. The call returns `0`, sets `meta.cells_len` to
+`0`, and reports the required size in `meta.cells_needed`; the caller grows its
+buffers and calls again. The Go bridge reuses its buffers across calls so the
+render loop does not allocate per frame.
 
 ## Current Runtime Notes
 
 - The Rust backend is Windows-only today.
 - Session creation now uses a ConPTY-only Windows backend.
 - The snapshot is diagnostic data for the current smoke path, not a stable renderer-facing screen model yet.
-- Non-ASCII cell content is currently downgraded to `?` in the exported fixed-size cell buffer.
+- Combining marks (U+0300 block, variation selectors, zero-width joiners) are
+  dropped rather than transported. The one-codepoint-per-cell transport cannot
+  carry them. They consume no column, so rows stay aligned; precomposed forms
+  such as U+00E9 are unaffected.
 
 ## Near-Term Expansion
 

@@ -13,6 +13,11 @@ type StyledCell struct {
 	FG         uint32
 	BG         uint32
 	Attributes uint16
+	// Continuation marks the trailing column of a double-width character. It
+	// carries no glyph, and renderers must skip it or the character prints
+	// twice. The zero value is a normal single-width cell, so cells built
+	// without this field render correctly.
+	Continuation bool
 }
 
 type Snapshot struct {

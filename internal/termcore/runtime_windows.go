@@ -22,13 +22,32 @@ type Runtime struct {
 
 type Session struct {
 	handle *C.GortSessionHandle
+
+	// Cell buffers reused across snapshots so the render loop does not
+	// allocate per frame. Grown on demand when the grid outgrows them.
+	bufChars  []uint32
+	bufFG     []uint32
+	bufBG     []uint32
+	bufAttrs  []uint16
+	bufWidths []uint8
 }
+
+// Column counts reported in the core's widths array.
+const (
+	cWidthContinuation uint8 = 0
+	cWidthWide         uint8 = 2
+)
 
 type StyledCell struct {
 	Char       rune
 	FG         uint32
 	BG         uint32
 	Attributes uint16
+	// Continuation marks the trailing column of a double-width character. It
+	// carries no glyph, and renderers must skip it or the character prints
+	// twice. The zero value is a normal single-width cell, so cells built
+	// without this field render correctly.
+	Continuation bool
 }
 
 type Snapshot struct {
@@ -155,55 +174,96 @@ func (s *Session) WriteInput(input string) error {
 	return nil
 }
 
+// ensureCellCapacity grows the reusable cell buffers to hold at least n cells.
+func (s *Session) ensureCellCapacity(n int) {
+	if len(s.bufChars) >= n {
+		return
+	}
+	s.bufChars = make([]uint32, n)
+	s.bufFG = make([]uint32, n)
+	s.bufBG = make([]uint32, n)
+	s.bufAttrs = make([]uint16, n)
+	s.bufWidths = make([]uint8, n)
+}
+
 func (s *Session) Snapshot() (Snapshot, error) {
 	if s == nil || s.handle == nil {
 		return Snapshot{}, fmt.Errorf("session unavailable")
 	}
 
-	var snapshot C.GortSnapshot
-	result := int32(C.gort_session_snapshot(s.handle, &snapshot))
-	if result != 0 {
-		return Snapshot{}, fmt.Errorf("rust core snapshot failed: %d", result)
+	// Start with a grid-sized guess; the core reports what it actually needs.
+	s.ensureCellCapacity(80 * 25)
+
+	var meta C.GortSnapshotMeta
+	// One retry is enough: cells_needed is exact, so the second call fits.
+	for attempt := 0; attempt < 2; attempt++ {
+		result := int32(C.gort_session_snapshot(
+			s.handle,
+			&meta,
+			(*C.uint32_t)(unsafe.Pointer(&s.bufChars[0])),
+			(*C.uint32_t)(unsafe.Pointer(&s.bufFG[0])),
+			(*C.uint32_t)(unsafe.Pointer(&s.bufBG[0])),
+			(*C.uint16_t)(unsafe.Pointer(&s.bufAttrs[0])),
+			(*C.uint8_t)(unsafe.Pointer(&s.bufWidths[0])),
+			C.uintptr_t(len(s.bufChars)),
+		))
+		if result != 0 {
+			return Snapshot{}, fmt.Errorf("rust core snapshot failed: %d", result)
+		}
+		if int(meta.cells_needed) <= len(s.bufChars) {
+			break
+		}
+		s.ensureCellCapacity(int(meta.cells_needed))
 	}
 
 	preview := ""
-	if snapshot.preview_len > 0 {
-		preview = C.GoStringN((*C.char)(unsafe.Pointer(&snapshot.preview[0])), C.int(snapshot.preview_len))
+	if meta.preview_len > 0 {
+		preview = C.GoStringN((*C.char)(unsafe.Pointer(&meta.preview[0])), C.int(meta.preview_len))
 	}
 
-	gridLines := make([]string, 0, int(snapshot.cell_rows))
-	styledCells := make([]StyledCell, 0, int(snapshot.cells_len))
-	if snapshot.cells_len > 0 && snapshot.cell_cols > 0 {
-		cells := C.GoBytes(unsafe.Pointer(&snapshot.cells[0]), C.int(snapshot.cells_len))
-		fg := unsafe.Slice((*uint32)(unsafe.Pointer(&snapshot.cell_fg[0])), int(snapshot.cells_len))
-		bg := unsafe.Slice((*uint32)(unsafe.Pointer(&snapshot.cell_bg[0])), int(snapshot.cells_len))
-		attrs := unsafe.Slice((*uint16)(unsafe.Pointer(&snapshot.cell_attrs[0])), int(snapshot.cells_len))
-		width := int(snapshot.cell_cols)
-		for idx, cell := range cells {
+	count := int(meta.cells_len)
+	gridLines := make([]string, 0, int(meta.cell_rows))
+	styledCells := make([]StyledCell, 0, count)
+	if count > 0 && meta.cell_cols > 0 {
+		for idx := 0; idx < count; idx++ {
 			styledCells = append(styledCells, StyledCell{
-				Char:       rune(cell),
-				FG:         fg[idx],
-				BG:         bg[idx],
-				Attributes: attrs[idx],
+				Char:         rune(s.bufChars[idx]),
+				FG:           s.bufFG[idx],
+				BG:           s.bufBG[idx],
+				Attributes:   s.bufAttrs[idx],
+				Continuation: s.bufWidths[idx] == cWidthContinuation,
 			})
 		}
-		for start := 0; start+width <= len(cells); start += width {
-			line := strings.TrimRight(string(cells[start:start+width]), " ")
-			gridLines = append(gridLines, line)
+
+		width := int(meta.cell_cols)
+		var line strings.Builder
+		for start := 0; start+width <= count; start += width {
+			line.Reset()
+			for col := 0; col < width; col++ {
+				cell := styledCells[start+col]
+				// Continuation cells are the second column of a wide glyph;
+				// emitting them would duplicate the character in text views,
+				// scrollback, search, and clipboard selections.
+				if cell.Continuation {
+					continue
+				}
+				line.WriteRune(cell.Char)
+			}
+			gridLines = append(gridLines, strings.TrimRight(line.String(), " "))
 		}
 	}
 
 	return Snapshot{
-		Rows:          uint16(snapshot.rows),
-		Cols:          uint16(snapshot.cols),
-		CursorRow:     uint16(snapshot.cursor_row),
-		CursorCol:     uint16(snapshot.cursor_col),
-		CursorVisible: snapshot.cursor_visible != 0,
-		Running:       snapshot.running != 0,
-		ExitCode:      int32(snapshot.exit_code),
+		Rows:          uint16(meta.rows),
+		Cols:          uint16(meta.cols),
+		CursorRow:     uint16(meta.cursor_row),
+		CursorCol:     uint16(meta.cursor_col),
+		CursorVisible: meta.cursor_visible != 0,
+		Running:       meta.running != 0,
+		ExitCode:      int32(meta.exit_code),
 		Preview:       preview,
-		CellRows:      uint16(snapshot.cell_rows),
-		CellCols:      uint16(snapshot.cell_cols),
+		CellRows:      uint16(meta.cell_rows),
+		CellCols:      uint16(meta.cell_cols),
 		GridLines:     gridLines,
 		Cells:         styledCells,
 	}, nil
